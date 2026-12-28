@@ -353,6 +353,7 @@ const ADJUST_ZH: &[(&str, &str)] = &[
     ("brightness", "亮度"),
     ("seek", "快进 / 快退"),
     ("scroll_h", "横向滚动"),
+    ("scroll_v", "纵向滚动"),
     ("zoom", "缩放"),
     ("tabs", "标签页"),
     ("desktops", "桌面"),

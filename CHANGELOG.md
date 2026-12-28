@@ -10,6 +10,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   system language uses 简体中文 when the Windows display language is Simplified Chinese and English for anything
   else. The settings window and the tray menu switch at once, and the choice is kept in `ui.json` next to your
   settings. (#9, by @888866669999)
+- **Vertical scroll** as a continuous action for edges and twists, next to horizontal scroll.
+- Internal: the engine reports config problems and update failures as typed values so the UI can translate them.
+  (`skip-changelog` for the refactor itself; the visible result is the language setting.)
 
 ## [0.2.0] - 2026-12-05
 
