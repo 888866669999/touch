@@ -1,5 +1,6 @@
 //! The background agent: the gesture engine and the tray icon, on a plain Win32 message loop. It never loads
 //! the UI; settings run in a separate `touch.exe --settings` process that exists only while its window is open.
+use crate::i18n::{self, Key, Lang, tr};
 use crate::{PRODUCT_NAME, ipc, platform, update};
 use gestures_engine::{Engine, EngineEvent, load_config, save_config};
 use std::sync::mpsc;
@@ -62,18 +63,29 @@ pub fn run(_instance: ipc::Instance, show_settings: bool) {
         .expect("engine event thread");
 
     let menu = Menu::new();
-    let settings = MenuItem::new("Settings", true, None);
-    let pause = CheckMenuItem::new("Pause gestures", true, !config.enabled, None);
-    let startup = CheckMenuItem::new("Start with Windows", true, platform::autostart(), None);
-    let quit = MenuItem::new("Quit", true, None);
+    let mut lang = i18n::current_lang();
+    let settings = MenuItem::new(tr(lang, Key::TraySettings), true, None);
+    let pause = CheckMenuItem::new(
+        tr(lang, Key::TrayPauseGestures),
+        true,
+        !config.enabled,
+        None,
+    );
+    let startup = CheckMenuItem::new(
+        tr(lang, Key::StartWithWindows),
+        true,
+        platform::autostart(),
+        None,
+    );
+    let quit = MenuItem::new(tr(lang, Key::TrayQuit), true, None);
     menu.append_items(&[&settings, &pause, &startup, &quit])
         .expect("tray menu");
     // "Update to Touch X.Y.Z" sits at the top of the menu while a newer version is known.
     let update_item = MenuItem::new("", true, None);
     let mut update_shown = false;
-    let mut show_update = |menu: &Menu| match update::State::load().available() {
+    let mut show_update = |menu: &Menu, lang: Lang| match update::State::load().available() {
         Some(version) => {
-            update_item.set_text(format!("Update to Touch {version}"));
+            update_item.set_text(i18n::update_to_version(lang, version));
             if !update_shown {
                 update_shown = menu.insert(&update_item, 0).is_ok();
             }
@@ -83,7 +95,7 @@ pub fn run(_instance: ipc::Instance, show_settings: bool) {
         }
         None => {}
     };
-    show_update(&menu);
+    show_update(&menu, lang);
     update::spawn_background(move |_| post(UPDATE));
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
@@ -106,10 +118,19 @@ pub fn run(_instance: ipc::Instance, show_settings: bool) {
                     engine.set_config(config.clone());
                     pause.set_checked(!config.enabled);
                     startup.set_checked(platform::autostart());
-                    show_update(&menu);
+                    // The settings window also signals a reload after it saves the language.
+                    let next = i18n::current_lang();
+                    if next != lang {
+                        lang = next;
+                        settings.set_text(tr(lang, Key::TraySettings));
+                        pause.set_text(tr(lang, Key::TrayPauseGestures));
+                        startup.set_text(tr(lang, Key::StartWithWindows));
+                        quit.set_text(tr(lang, Key::TrayQuit));
+                    }
+                    show_update(&menu, lang);
                 }
                 UPDATE => {
-                    show_update(&menu);
+                    show_update(&menu, lang);
                     ipc::signal(ipc::SETTINGS_RELOAD);
                 }
                 _ => {}

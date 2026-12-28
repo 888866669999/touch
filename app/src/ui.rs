@@ -1,3 +1,7 @@
+use crate::i18n::{
+    self, Failure, Key, Lang, LanguagePref, UiPrefs, adjust_label, tr, trigger_description,
+    trigger_group, trigger_label,
+};
 use gestures_engine::Action;
 use gestures_engine::*;
 use gpui::{prelude::*, *};
@@ -15,7 +19,9 @@ use std::{
 };
 pub struct Model {
     pub config: Config,
-    pub warning: String,
+    pub warning: Option<Failure>,
+    pub lang: Lang,
+    pub pref: LanguagePref,
     pub autostart: bool,
     pub update: Update,
     pub check_updates: bool,
@@ -47,7 +53,7 @@ impl ConfigWriter {
                     match save_config(&latest) {
                         Ok(()) => crate::ipc::signal(crate::ipc::AGENT_RELOAD),
                         Err(e) => {
-                            let error = format!("Couldn't save settings: {e}");
+                            let error = Failure::SaveConfig(e.to_string());
                             let _ = events.send_blocking(crate::AppEvent::Error(error));
                         }
                     }
@@ -85,7 +91,7 @@ pub enum Update {
     },
     /// Downloading and checking the setup program.
     Installing(String),
-    Failed(String),
+    Failed(crate::update::UpdateError),
 }
 impl Update {
     pub fn from_state(state: &crate::update::State) -> Self {
@@ -114,7 +120,10 @@ impl Model {
             let _ = events.send_blocking(crate::AppEvent::Checked(crate::update::check()));
         });
     }
-    pub fn checked(&mut self, result: Result<Option<crate::update::Release>, String>) {
+    pub fn checked(
+        &mut self,
+        result: Result<Option<crate::update::Release>, crate::update::UpdateError>,
+    ) {
         match result {
             Ok(release) => {
                 let mut state = crate::update::State::load();
@@ -135,7 +144,7 @@ impl Model {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = crate::update::check().and_then(|release| {
-                let release = release.ok_or("Touch is already up to date.")?;
+                let release = release.ok_or(crate::update::UpdateError::UpToDate)?;
                 crate::update::install(&release)
             });
             let _ = events.send_blocking(match result {
@@ -149,7 +158,23 @@ impl Model {
         state.check = on;
         match state.save() {
             Ok(()) => self.check_updates = on,
-            Err(e) => self.warning = format!("Couldn't save the update setting: {e}"),
+            Err(e) => self.warning = Some(Failure::SaveUpdateSetting(e.to_string())),
+        }
+    }
+    /// Saves the language choice and applies it at once: the window redraws in the new language and the
+    /// agent is told to reload, which relabels the tray menu.
+    fn set_language(&mut self, pref: LanguagePref) {
+        if pref == self.pref {
+            return;
+        }
+        self.pref = pref;
+        self.lang = i18n::resolve(pref, i18n::system_langid());
+        match (UiPrefs { language: pref }).save() {
+            Ok(()) => {
+                self.warning = None;
+                crate::ipc::signal(crate::ipc::AGENT_RELOAD);
+            }
+            Err(e) => self.warning = Some(Failure::SaveLanguage(e.to_string())),
         }
     }
     pub fn refresh_platform(&mut self) {
@@ -161,12 +186,12 @@ impl Model {
     pub fn save(&mut self) {
         self.conflicts = windows_conflicts(&self.config);
         let _ = self.events.try_send(crate::AppEvent::Refresh);
-        let errors = validate(&self.config);
-        if !errors.is_empty() {
-            self.warning = errors.join(" · ");
+        let problems = problems(&self.config);
+        if !problems.is_empty() {
+            self.warning = Some(Failure::Problems(problems));
             return;
         }
-        self.warning.clear();
+        self.warning = None;
         self.writer.write(self.config.clone());
     }
 }
@@ -332,18 +357,18 @@ impl Settings {
         m.save();
     }
 }
-fn caption(a: &Action) -> String {
+fn caption(lang: Lang, a: &Action) -> String {
     match a {
-        Action::None => "Not assigned".into(),
+        Action::None => tr(lang, Key::NotAssigned).to_owned(),
         Action::Preset { name } => presets()
             .iter()
             .find(|p| p.name == name)
-            .map(|p| p.label.to_string())
+            .map(|p| i18n::preset_label(lang, p).to_owned())
             .unwrap_or(name.clone()),
         Action::Keys { keys } => keys.clone(),
-        Action::Launch { .. } => "Launch app".into(),
-        Action::Url { .. } => "Open URL".into(),
-        Action::Adjust { target, .. } => adjust_info(target).label.into(),
+        Action::Launch { .. } => tr(lang, Key::LaunchApp).to_owned(),
+        Action::Url { .. } => tr(lang, Key::OpenUrl).to_owned(),
+        Action::Adjust { target, .. } => adjust_label(lang, adjust_info(target)).to_owned(),
     }
 }
 impl Render for Settings {
@@ -387,6 +412,7 @@ impl Render for Settings {
         }
         let selected_action = self.action();
         let model = self.model.borrow();
+        let lang = model.lang;
         let config = &model.config;
         let mut nav = div()
             .id("gestures")
@@ -408,9 +434,9 @@ impl Render for Settings {
                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                 })
                 .label(if matches!(model.update, Update::Available { .. }) {
-                    "General settings · Update available"
+                    tr(lang, Key::GeneralSettingsUpdate)
                 } else {
-                    "General settings"
+                    tr(lang, Key::GeneralSettings)
                 })
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.general = true;
@@ -419,13 +445,14 @@ impl Render for Settings {
                 })),
         );
         for group in unique_groups(triggers().iter().map(|t| t.group)) {
-            nav = nav.child(
-                div()
-                    .mt_3()
-                    .text_xs()
-                    .text_color(rgb(muted))
-                    .child(group.to_uppercase()),
-            );
+            let title = trigger_group(lang, group);
+            nav = nav.child(div().mt_3().text_xs().text_color(rgb(muted)).child(
+                if lang == Lang::En {
+                    title.to_uppercase()
+                } else {
+                    title.to_owned()
+                },
+            ));
             for t in triggers().iter().filter(|t| t.group == group) {
                 let id = t.id;
                 let selected = !self.general && self.selected == id;
@@ -472,71 +499,71 @@ impl Render for Settings {
                     };
                     diagram = diagram.child(zone);
                 }
-                nav =
-                    nav.child(
-                        div()
-                            .id(id)
-                            .h(px(60.))
-                            .flex_shrink_0()
-                            .relative()
-                            .rounded_lg()
-                            .p_2()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .bg(rgb(if selected {
-                                if light { 0xe7e7e7 } else { 0x333333 }
-                            } else {
-                                bg
-                            }))
-                            .hover(|s| s.bg(rgb(if light { 0xeaeaea } else { 0x303030 })))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(16.))
-                                    .w(px(3.))
-                                    .h(px(28.))
-                                    .rounded_full()
-                                    .bg(rgb(accent))
-                                    .opacity(if selected { 1. } else { 0. }),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded_lg()
-                                    .bg(rgb(accent))
-                                    .opacity(if flash {
-                                        self.model
-                                            .borrow()
-                                            .flash
-                                            .as_ref()
-                                            .map(|(_, time)| {
-                                                0.22 * (1. - time.elapsed().as_secs_f32() / 0.65)
-                                                    .max(0.)
-                                            })
-                                            .unwrap_or(0.)
-                                    } else {
-                                        0.
-                                    }),
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.editor_scroll.set_offset(point(px(0.), px(0.)));
-                                s.selected = id.into();
-                                s.general = false;
-                                s.recording = false;
-                                s.sync_fields(w, cx);
-                                cx.notify();
-                            }))
-                            .child(diagram.relative())
-                            .child(div().flex().flex_col().child(t.label).child(
-                                div().text_xs().text_color(rgb(muted)).child(caption(
-                                    config.bindings.get(id).unwrap_or(&Action::None),
-                                )),
+                nav = nav.child(
+                    div()
+                        .id(id)
+                        .h(px(60.))
+                        .flex_shrink_0()
+                        .relative()
+                        .rounded_lg()
+                        .p_2()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .bg(rgb(if selected {
+                            if light { 0xe7e7e7 } else { 0x333333 }
+                        } else {
+                            bg
+                        }))
+                        .hover(|s| s.bg(rgb(if light { 0xeaeaea } else { 0x303030 })))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(16.))
+                                .w(px(3.))
+                                .h(px(28.))
+                                .rounded_full()
+                                .bg(rgb(accent))
+                                .opacity(if selected { 1. } else { 0. }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_lg()
+                                .bg(rgb(accent))
+                                .opacity(if flash {
+                                    self.model
+                                        .borrow()
+                                        .flash
+                                        .as_ref()
+                                        .map(|(_, time)| {
+                                            0.22 * (1. - time.elapsed().as_secs_f32() / 0.65)
+                                                .max(0.)
+                                        })
+                                        .unwrap_or(0.)
+                                } else {
+                                    0.
+                                }),
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.editor_scroll.set_offset(point(px(0.), px(0.)));
+                            s.selected = id.into();
+                            s.general = false;
+                            s.recording = false;
+                            s.sync_fields(w, cx);
+                            cx.notify();
+                        }))
+                        .child(diagram.relative())
+                        .child(div().flex().flex_col().child(trigger_label(lang, t)).child(
+                            div().text_xs().text_color(rgb(muted)).child(caption(
+                                lang,
+                                config.bindings.get(id).unwrap_or(&Action::None),
                             )),
-                    );
+                        )),
+                );
             }
         }
         let mut panel = div()
@@ -551,35 +578,32 @@ impl Render for Settings {
             .gap_3()
             .min_w_0();
         if self.general {
-            panel = panel.child(div().text_2xl().child("General")).child(
-                div()
-                    .text_color(rgb(muted))
-                    .child("Make your touchpad feel like yours."),
-            );
+            panel = panel
+                .child(div().text_2xl().child(tr(lang, Key::General)))
+                .child(
+                    div()
+                        .text_color(rgb(muted))
+                        .child(tr(lang, Key::GeneralTagline)),
+                );
             panel = panel.child(self.updates_card(&model, card, line, muted, cx));
             for (id, label, description, on) in [
                 (
                     "enabled",
-                    "Enable gestures",
-                    "Pause or resume all Touch gestures.",
+                    Key::EnableGestures,
+                    Key::EnableGesturesDesc,
                     config.enabled,
                 ),
-                (
-                    "drag",
-                    "Three-finger drag",
-                    "Replaces three-finger swipes and tap with dragging.",
-                    config.drag3,
-                ),
+                ("drag", Key::Drag3, Key::Drag3Desc, config.drag3),
                 (
                     "freeze",
-                    "Keep pointer still",
-                    "Freeze the pointer during edge slides.",
+                    Key::FreezeCursor,
+                    Key::FreezeCursorDesc,
                     config.freeze_cursor,
                 ),
             ] {
                 panel = panel.child(
                     setting_card(card, line)
-                        .child(setting_text(label, description, muted))
+                        .child(setting_text(tr(lang, label), tr(lang, description), muted))
                         .child(Switch::new(id).checked(on).on_click(cx.listener(
                             move |s, _, _, cx| {
                                 s.toggle(id);
@@ -588,21 +612,23 @@ impl Render for Settings {
                         ))),
                 );
             }
-            for (id, label, value) in [
-                ("edge", "Edge width", config.edge_width_mm),
-                ("swipe", "Swipe distance", config.swipe_distance_mm),
+            for (id, label, description, value) in [
+                (
+                    "edge",
+                    Key::EdgeWidth,
+                    Key::EdgeWidthDesc,
+                    config.edge_width_mm,
+                ),
+                (
+                    "swipe",
+                    Key::SwipeDistance,
+                    Key::SwipeDistanceDesc,
+                    config.swipe_distance_mm,
+                ),
             ] {
                 panel = panel.child(
                     setting_card(card, line)
-                        .child(setting_text(
-                            label,
-                            if id == "edge" {
-                                "Width of the active zone along each edge."
-                            } else {
-                                "Distance before a swipe is recognised."
-                            },
-                            muted,
-                        ))
+                        .child(setting_text(tr(lang, label), tr(lang, description), muted))
                         .child(
                             div()
                                 .flex()
@@ -632,14 +658,15 @@ impl Render for Settings {
                 .child(
                     setting_card(card, line)
                         .child(setting_text(
-                            "Start with Windows",
-                            "Keep Touch available in the notification area.",
+                            tr(lang, Key::StartWithWindows),
+                            tr(lang, Key::StartWithWindowsDesc),
                             muted,
                         ))
                         .child(Switch::new("autostart").checked(model.autostart).on_click(
                             cx.listener(|s, on, _, cx| {
                                 if let Err(e) = crate::platform::set_autostart(*on) {
-                                    s.model.borrow_mut().warning = e.to_string();
+                                    s.model.borrow_mut().warning =
+                                        Some(Failure::Autostart(e.to_string()));
                                 }
                                 let mut m = s.model.borrow_mut();
                                 m.autostart = crate::platform::autostart();
@@ -651,8 +678,8 @@ impl Render for Settings {
                 .child(
                     setting_card(card, line)
                         .child(setting_text(
-                            "Check for updates automatically",
-                            "Once a day, and never on a metered connection.",
+                            tr(lang, Key::CheckUpdates),
+                            tr(lang, Key::CheckUpdatesDesc),
                             muted,
                         ))
                         .child(
@@ -667,14 +694,57 @@ impl Render for Settings {
                 .child(
                     setting_card(card, line)
                         .child(setting_text(
-                            "Restore defaults",
-                            "Reset all gestures and preferences.",
+                            tr(lang, Key::Language),
+                            tr(lang, Key::LanguageDesc),
+                            muted,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .flex_shrink_0()
+                                .justify_end()
+                                .items_center()
+                                .gap_2()
+                                .children(
+                                    [
+                                        (LanguagePref::System, tr(lang, Key::FollowSystemLanguage)),
+                                        (LanguagePref::En, "English"),
+                                        (LanguagePref::ZhCn, "简体中文"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (pref, label))| {
+                                            let selected = model.pref == pref;
+                                            Button::new(("language", i))
+                                                .outline()
+                                                .selected(selected)
+                                                .when(selected, |b| {
+                                                    b.border_color(rgb(accent))
+                                                        .bg(rgba((accent << 8) | 0x1f))
+                                                })
+                                                .label(label)
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    s.model.borrow_mut().set_language(pref);
+                                                    cx.notify();
+                                                }))
+                                        },
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    setting_card(card, line)
+                        .child(setting_text(
+                            tr(lang, Key::RestoreDefaults),
+                            tr(lang, Key::RestoreDefaultsDesc),
                             muted,
                         ))
                         .child(
                             Button::new("reset")
                                 .outline()
-                                .label("Reset to defaults")
+                                .label(tr(lang, Key::ResetToDefaults))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.model.borrow_mut().config = Config::default();
                                     s.model.borrow_mut().save();
@@ -686,14 +756,14 @@ impl Render for Settings {
                 .child(
                     setting_card(card, line)
                         .child(setting_text(
-                            "Configuration",
-                            "Your bindings are saved locally as JSON.",
+                            tr(lang, Key::Configuration),
+                            tr(lang, Key::ConfigurationDesc),
                             muted,
                         ))
                         .child(
                             Button::new("folder")
                                 .outline()
-                                .label("Open folder")
+                                .label(tr(lang, Key::OpenFolder))
                                 .on_click(|_, _, cx| {
                                     cx.open_url(&config_path().parent().unwrap().to_string_lossy())
                                 }),
@@ -702,17 +772,26 @@ impl Render for Settings {
                 .child(concat!("Touch ", env!("CARGO_PKG_VERSION")));
         } else {
             let t = triggers().iter().find(|t| t.id == self.selected).unwrap();
+            let group = trigger_group(lang, t.group);
             panel = panel
                 .child(
                     div()
                         .text_sm()
                         .text_color(rgb(muted))
-                        .child(t.group.to_uppercase()),
+                        .child(if lang == Lang::En {
+                            group.to_uppercase()
+                        } else {
+                            group.to_owned()
+                        }),
                 )
-                .child(div().text_2xl().child(t.label))
-                .child(div().text_color(rgb(muted)).child(t.description));
+                .child(div().text_2xl().child(trigger_label(lang, t)))
+                .child(
+                    div()
+                        .text_color(rgb(muted))
+                        .child(trigger_description(lang, t)),
+                );
             if config.drag3 && (t.id.starts_with("swipe3") || t.id == "tap3") {
-                panel = panel.child("Disabled while three-finger drag is on.");
+                panel = panel.child(tr(lang, Key::DisabledByDrag));
             }
             for conflict in model
                 .conflicts
@@ -732,16 +811,17 @@ impl Render for Settings {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Windows gestures overlap"),
+                                .child(tr(lang, Key::ConflictTitle)),
                         )
-                        .child(div().text_sm().child(format!(
-                            "{}. Otherwise, both actions may run.",
-                            conflict.message
+                        .child(div().text_sm().child(i18n::conflict_body(
+                            lang,
+                            conflict.trigger_prefix,
+                            &conflict.message,
                         )))
                         .child(
                             Button::new("windows-settings")
                                 .outline()
-                                .label("Open touchpad settings")
+                                .label(tr(lang, Key::OpenTouchpadSettings))
                                 .on_click(|_, _, cx| cx.open_url("ms-settings:devices-touchpad")),
                         ),
                 );
@@ -749,19 +829,27 @@ impl Render for Settings {
             if !t.continuous {
                 panel = panel.child(
                     setting_card(card, line)
-                        .child(setting_text("Action", &caption(&selected_action), muted))
-                        .child(Button::new("test").outline().label("Test action").on_click(
-                            cx.listener(|s, _, _, _| {
-                                let action = s.action();
-                                let events = s.model.borrow().events.clone();
-                                std::thread::spawn(move || {
-                                    if let Err(e) = perform(&action) {
-                                        let _ = events
-                                            .send_blocking(crate::AppEvent::Error(e.to_string()));
-                                    }
-                                });
-                            }),
-                        )),
+                        .child(setting_text(
+                            tr(lang, Key::Action),
+                            &caption(lang, &selected_action),
+                            muted,
+                        ))
+                        .child(
+                            Button::new("test")
+                                .outline()
+                                .label(tr(lang, Key::TestAction))
+                                .on_click(cx.listener(|s, _, _, _| {
+                                    let action = s.action();
+                                    let events = s.model.borrow().events.clone();
+                                    std::thread::spawn(move || {
+                                        if let Err(e) = perform(&action) {
+                                            let _ = events.send_blocking(crate::AppEvent::Error(
+                                                Failure::Action(e.to_string()),
+                                            ));
+                                        }
+                                    });
+                                })),
+                        ),
                 );
             }
             if t.continuous {
@@ -774,7 +862,7 @@ impl Render for Settings {
                         .when(matches!(selected_action, Action::None), |b| {
                             b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                         })
-                        .label("Not assigned")
+                        .label(tr(lang, Key::NotAssigned))
                         .on_click(cx.listener(|s, _, w, cx| s.bind(Action::None, w, cx))),
                 );
                 for info in adjust_targets() {
@@ -789,7 +877,7 @@ impl Render for Settings {
                             })
                             .w(px(148.))
                             .h(px(38.))
-                            .label(info.label)
+                            .label(adjust_label(lang, info))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 let target = match target {
                                     "brightness" => AdjustTarget::Brightness,
@@ -831,7 +919,7 @@ impl Render for Settings {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child("Adjust action")
+                        .child(tr(lang, Key::AdjustAction))
                         .child(targets),
                 );
                 if let Action::Adjust {
@@ -841,17 +929,20 @@ impl Render for Settings {
                 } = self.action()
                 {
                     let info = adjust_info(&target);
-                    let unit = if t.id == "twist4" {
-                        "degrees"
-                    } else {
-                        info.unit
-                    };
+                    let unit = i18n::unit_label(
+                        lang,
+                        if t.id == "twist4" {
+                            "degrees"
+                        } else {
+                            info.unit
+                        },
+                    );
                     let hint = if t.id == "twist4" {
-                        format!("About {:.0} steps per quarter turn", 90. / step)
+                        i18n::quarter_turn_hint(lang, 90. / step)
                     } else if matches!(target, AdjustTarget::Brightness) {
-                        format!("About {:.0} % per finger-width (10 mm)", 10. / step)
+                        i18n::percent_hint(lang, 10. / step)
                     } else {
-                        format!("About {:.1} steps per finger-width (10 mm)", 10. / step)
+                        i18n::steps_hint(lang, 10. / step)
                     };
                     let (min, max, _) = step_range(&target, t.id);
                     let min = min.min(step as f32);
@@ -859,7 +950,7 @@ impl Render for Settings {
                     panel = panel
                         .child(
                             setting_card(card, line)
-                                .child(setting_text("Step distance", &hint, muted))
+                                .child(setting_text(tr(lang, Key::StepDistance), &hint, muted))
                                 .child(
                                     div()
                                         .w(px(190.))
@@ -867,13 +958,11 @@ impl Render for Settings {
                                         .flex()
                                         .flex_col()
                                         .gap_3()
-                                        .child(div().text_right().child(format!(
-                                            "{step:.2} {unit} / {}",
-                                            if matches!(target, AdjustTarget::Brightness) {
-                                                "1 %"
-                                            } else {
-                                                "step"
-                                            }
+                                        .child(div().text_right().child(i18n::step_readout(
+                                            lang,
+                                            step,
+                                            unit,
+                                            matches!(target, AdjustTarget::Brightness),
                                         )))
                                         .child(Slider::new(&self.slider))
                                         .child(
@@ -890,8 +979,8 @@ impl Render for Settings {
                         .child(
                             setting_card(card, line)
                                 .child(setting_text(
-                                    "Reverse direction",
-                                    "Swap increase and decrease.",
+                                    tr(lang, Key::ReverseDirection),
+                                    tr(lang, Key::ReverseDirectionDesc),
                                     muted,
                                 ))
                                 .child(Switch::new("reverse").checked(reverse).on_click(
@@ -917,9 +1006,9 @@ impl Render for Settings {
                         );
                     if matches!(target, AdjustTarget::Custom { .. }) {
                         panel = panel
-                            .child("Increase chord")
+                            .child(tr(lang, Key::IncreaseChord))
                             .child(Input::new(&self.fields[0]))
-                            .child("Decrease chord")
+                            .child(tr(lang, Key::DecreaseChord))
                             .child(Input::new(&self.fields[1]));
                     }
                 }
@@ -936,7 +1025,7 @@ impl Render for Settings {
                                 .when(matches!(selected_action, Action::None), |b| {
                                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                                 })
-                                .label("Not assigned")
+                                .label(tr(lang, Key::NotAssigned))
                                 .on_click(cx.listener(|s, _, w, cx| s.bind(Action::None, w, cx))),
                         )
                         .child(
@@ -946,7 +1035,7 @@ impl Render for Settings {
                                 .when(matches!(selected_action, Action::Keys { .. }), |b| {
                                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                                 })
-                                .label("Custom keys")
+                                .label(tr(lang, Key::CustomKeys))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.bind(
                                         Action::Keys {
@@ -964,7 +1053,7 @@ impl Render for Settings {
                                 .when(matches!(selected_action, Action::Launch { .. }), |b| {
                                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                                 })
-                                .label("Launch app")
+                                .label(tr(lang, Key::LaunchApp))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.bind(
                                         Action::Launch {
@@ -983,7 +1072,7 @@ impl Render for Settings {
                                 .when(matches!(selected_action, Action::Url { .. }), |b| {
                                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                                 })
-                                .label("Open URL")
+                                .label(tr(lang, Key::OpenUrl))
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.bind(
                                         Action::Url {
@@ -1003,9 +1092,9 @@ impl Render for Settings {
                                 Button::new("record")
                                     .outline()
                                     .label(if self.recording {
-                                        "Press a key combination… (Esc cancels)"
+                                        tr(lang, Key::PressKeys)
                                     } else {
-                                        "Record shortcut"
+                                        tr(lang, Key::RecordShortcut)
                                     })
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.recording = true;
@@ -1015,7 +1104,7 @@ impl Render for Settings {
                             )
                             .child(
                                 Switch::new("win")
-                                    .label("Include Win key (for shortcuts Windows intercepts)")
+                                    .label(tr(lang, Key::IncludeWin))
                                     .checked(self.win)
                                     .on_click(cx.listener(|s, v, _, cx| {
                                         s.win = *v;
@@ -1024,19 +1113,20 @@ impl Render for Settings {
                             );
                     }
                     Action::Launch { .. } => {
+                        let prompt: SharedString = tr(lang, Key::Choose).into();
                         panel = panel
                             .child(Input::new(&self.fields[0]))
                             .child(Input::new(&self.fields[1]))
                             .child(
                                 Button::new("browse")
                                     .outline()
-                                    .label("Choose application or document…")
-                                    .on_click(cx.listener(|_s, _, w, cx| {
+                                    .label(tr(lang, Key::ChooseApp))
+                                    .on_click(cx.listener(move |_s, _, w, cx| {
                                         let paths = cx.prompt_for_paths(PathPromptOptions {
                                             files: true,
                                             directories: false,
                                             multiple: false,
-                                            prompt: Some("Choose".into()),
+                                            prompt: Some(prompt.clone()),
                                         });
                                         cx.spawn_in(w, async move |this, cx| {
                                             if let Ok(Ok(Some(paths))) = paths.await {
@@ -1063,7 +1153,13 @@ impl Render for Settings {
                 // Put common corner actions first; keep group order stable while editing.
                 groups.sort_by_key(|group| *group != "Media");
                 for group in groups {
-                    panel = panel.child(div().mt_3().text_sm().text_color(rgb(muted)).child(group));
+                    panel = panel.child(
+                        div()
+                            .mt_3()
+                            .text_sm()
+                            .text_color(rgb(muted))
+                            .child(i18n::preset_group(lang, group)),
+                    );
                     let mut buttons = div()
                         .flex_shrink_0()
                         .p_3()
@@ -1085,7 +1181,7 @@ impl Render for Settings {
                                     b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
                                 })
                                 .small()
-                                .label(p.label)
+                                .label(i18n::preset_label(lang, p))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.bind(Action::Preset { name: name.into() }, w, cx)
                                 })),
@@ -1172,20 +1268,24 @@ impl Render for Settings {
                                 cx.notify();
                             }))
                             .label(if config.enabled {
-                                "Gestures enabled"
+                                tr(lang, Key::GesturesEnabled)
                             } else {
-                                "Gestures paused"
+                                tr(lang, Key::GesturesPaused)
                             }),
                     ),
             )
             .child(div().flex().flex_1().min_h_0().child(nav).child(panel))
-            .child(div().px_6().py_2().text_xs().text_color(rgb(muted)).child(
-                if warning.is_empty() {
-                    "Changes save automatically".into()
-                } else {
-                    warning
-                },
-            ))
+            .child(
+                div()
+                    .px_6()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(muted))
+                    .child(match warning {
+                        Some(warning) => warning.text(lang),
+                        None => tr(lang, Key::ChangesSaved).to_owned(),
+                    }),
+            )
     }
 }
 
@@ -1201,20 +1301,19 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let current = env!("CARGO_PKG_VERSION");
+        let lang = model.lang;
         let description = match &model.update {
-            Update::Idle => format!("You have Touch {current}."),
-            Update::Checking => "Checking for updates…".into(),
-            Update::Latest => format!("Touch {current} is the latest version."),
-            Update::Available { version, .. } => {
-                format!("Touch {version} is available. You have {current}.")
-            }
-            Update::Installing(version) => format!("Downloading Touch {version}…"),
-            Update::Failed(e) => e.clone(),
+            Update::Idle => i18n::update_idle(lang, current),
+            Update::Checking => tr(lang, Key::CheckingForUpdates).to_owned(),
+            Update::Latest => i18n::update_latest(lang, current),
+            Update::Available { version, .. } => i18n::update_available(lang, version, current),
+            Update::Installing(version) => i18n::update_installing(lang, version),
+            Update::Failed(e) => i18n::update_error(lang, e),
         };
         let title = if matches!(model.update, Update::Available { .. }) {
-            "Update available"
+            tr(lang, Key::UpdateAvailable)
         } else {
-            "Updates"
+            tr(lang, Key::Updates)
         };
         let mut buttons = div().flex().gap_2().flex_shrink_0();
         match &model.update {
@@ -1227,7 +1326,7 @@ impl Settings {
                 buttons = buttons.child(
                     Button::new("whats-new")
                         .outline()
-                        .label("What's new")
+                        .label(tr(lang, Key::WhatsNew))
                         .on_click({
                             let page = page.clone();
                             move |_, _, cx| cx.open_url(&page)
@@ -1238,7 +1337,7 @@ impl Settings {
                     buttons.child(
                         Button::new("update")
                             .primary()
-                            .label("Update and restart")
+                            .label(tr(lang, Key::UpdateAndRestart))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.model.borrow_mut().install(version.clone());
                                 cx.notify();
@@ -1249,7 +1348,7 @@ impl Settings {
                     buttons.child(
                         Button::new("download")
                             .primary()
-                            .label("Download")
+                            .label(tr(lang, Key::Download))
                             .on_click(move |_, _, cx| cx.open_url(&page)),
                     )
                 };
@@ -1259,7 +1358,7 @@ impl Settings {
                 buttons = buttons.child(
                     Button::new("check-now")
                         .outline()
-                        .label("Check now")
+                        .label(tr(lang, Key::CheckNow))
                         .disabled(busy)
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.model.borrow_mut().check_now();

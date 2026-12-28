@@ -4,6 +4,13 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Added
+
+- Simplified Chinese. Under General, **Language** offers Follow system language, English and 简体中文. Follow
+  system language uses 简体中文 when the Windows display language is Simplified Chinese and English for anything
+  else. The settings window and the tray menu switch at once, and the choice is kept in `ui.json` next to your
+  settings. (by @888866669999)
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

@@ -2,6 +2,7 @@
 //! `touch.exe` runs the headless agent (gesture engine + tray). `touch.exe --settings` opens the settings
 //! window in its own short-lived process. A second launch opens settings; `--quit` stops the agent.
 mod agent;
+mod i18n;
 mod ipc;
 mod platform;
 mod settings;

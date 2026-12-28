@@ -1,7 +1,8 @@
 //! The settings window (`touch.exe --settings`). It edits the config file and tells the agent to reload it;
 //! the process exits when the window closes.
+use crate::i18n::{self, Failure, UiPrefs};
 use crate::{PRODUCT_NAME, ipc, platform, ui};
-use gestures_engine::{load_config, triggers};
+use gestures_engine::{load_config_detailed, triggers};
 use gpui::*;
 use std::{
     cell::RefCell,
@@ -29,13 +30,13 @@ pub enum AppEvent {
     Reload,
     /// A gesture fired; its row flashes.
     Flash(String),
-    Error(String),
+    Error(Failure),
     Refresh,
     /// A "Check now" finished.
-    Checked(Result<Option<crate::update::Release>, String>),
+    Checked(Result<Option<crate::update::Release>, crate::update::UpdateError>),
     /// The update's setup program started; it closes Touch, installs and starts it again.
     Installing,
-    InstallFailed(String),
+    InstallFailed(crate::update::UpdateError),
 }
 
 pub fn run() {
@@ -46,11 +47,15 @@ pub fn run() {
     Application::new().run(|cx| {
         gpui_component::init(cx);
         cx.global_mut::<gpui_component::Theme>().font_family = "Segoe UI Variable".into();
-        let (config, warning) = load_config();
+        let (config, issue) = load_config_detailed();
+        let prefs = UiPrefs::load();
+        let lang = i18n::resolve(prefs.language, i18n::system_langid());
         let (event_tx, event_rx) = async_channel::unbounded();
         let model = Rc::new(RefCell::new(ui::Model {
             config,
-            warning: warning.unwrap_or_default(),
+            warning: issue.map(Failure::Config),
+            lang,
+            pref: prefs.language,
             flash: None,
             autostart: platform::autostart(),
             update: ui::Update::from_state(&crate::update::State::load()),
@@ -90,7 +95,7 @@ pub fn run() {
                         AppEvent::Focus => open(model.clone(), cx),
                         AppEvent::Reload => {
                             let mut m = model.borrow_mut();
-                            m.config = load_config().0;
+                            m.config = load_config_detailed().0;
                             m.refresh_update();
                             m.refresh_platform();
                         }
@@ -108,7 +113,7 @@ pub fn run() {
                         AppEvent::Flash(trigger) => {
                             model.borrow_mut().flash = Some((trigger, Instant::now()));
                         }
-                        AppEvent::Error(e) => model.borrow_mut().warning = e,
+                        AppEvent::Error(e) => model.borrow_mut().warning = Some(e),
                         AppEvent::Refresh => {}
                     }
                     let mut m = model.borrow_mut();

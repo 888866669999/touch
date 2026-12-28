@@ -5,9 +5,11 @@
 //! downloaded, checked against the release's `SHA256SUMS.txt`, and run with `/P /R`. That shows only a progress
 //! bar, closes the running Touch, installs over it and starts it again. Only the per-user installer can update
 //! itself this way; other installs (the MSI, a build from source) get a link to the release instead.
+use crate::i18n::{self, Lang};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +24,51 @@ pub const RELEASES_PAGE: &str = "https://github.com/SumirSeth/touch/releases";
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long after the agent starts the first check waits, so it stays out of the way while Windows signs in.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
+
+/// Which WinHTTP call failed to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectStep {
+    Open,
+    Connect,
+    Request,
+}
+/// Why a check or an install failed. The UI shows it through `i18n::update_error`; `Display` gives the
+/// English text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// An install was asked for, but there is nothing newer than this build.
+    UpToDate,
+    Check(String),
+    ParseRelease(String),
+    NoVersion,
+    MissingAsset {
+        tag: String,
+        name: String,
+        page: String,
+    },
+    NotHttps,
+    Connect {
+        step: ConnectStep,
+        detail: String,
+    },
+    Http(u16),
+    Download(String),
+    NoChecksum {
+        asset: String,
+    },
+    ChecksumMismatch {
+        asset: String,
+    },
+    Save(String),
+    Start(String),
+    /// A message that is already in the right form.
+    Detail(String),
+}
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&i18n::update_error(Lang::En, self))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -40,16 +87,15 @@ impl Release {
     fn setup_name(&self) -> String {
         format!("touch_{}_x64-setup.exe", self.version())
     }
-    fn asset_url(&self, name: &str) -> Result<&str, String> {
+    fn asset_url(&self, name: &str) -> Result<&str, UpdateError> {
         self.assets
             .iter()
             .find(|(asset, _)| asset == name)
             .map(|(_, url)| url.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "Release {} has no file named {name}. Download it from {}.",
-                    self.tag, self.page
-                )
+            .ok_or_else(|| UpdateError::MissingAsset {
+                tag: self.tag.clone(),
+                name: name.to_owned(),
+                page: self.page.clone(),
             })
     }
 }
@@ -114,16 +160,15 @@ fn now() -> u64 {
 }
 
 /// Returns the latest release if it is newer than this build.
-pub fn check() -> Result<Option<Release>, String> {
+pub fn check() -> Result<Option<Release>, UpdateError> {
     // Tests can point at a local release description; only `file://` paths are accepted.
     let body = match std::env::var("TOUCH_RELEASE_URL")
         .ok()
         .and_then(|url| url.strip_prefix("file://").map(String::from))
     {
-        Some(path) => std::fs::read(path),
-        None => get(LATEST_URL).map_err(std::io::Error::other),
-    }
-    .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+        Some(path) => std::fs::read(path).map_err(|e| UpdateError::Check(e.to_string())),
+        None => get(LATEST_URL),
+    }?;
     let release = parse_release(&body)?;
     Ok(is_newer(release.version(), env!("CARGO_PKG_VERSION")).then_some(release))
 }
@@ -200,57 +245,57 @@ fn installed_by_setup() -> bool {
 
 /// Downloads and checks the release's setup program, then starts it. The setup closes this process and the agent,
 /// installs, and starts Touch again, so the caller should quit once this returns `Ok`.
-pub fn install(release: &Release) -> Result<(), String> {
+pub fn install(release: &Release) -> Result<(), UpdateError> {
     let dir = std::env::temp_dir().join("Touch-update");
     let setup = download_setup(release, &dir, get)?;
     std::process::Command::new(&setup)
         .args(["/P", "/R"])
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Couldn't start the update: {e}"))
+        .map_err(|e| UpdateError::Start(e.to_string()))
 }
 
 fn download_setup(
     release: &Release,
     dir: &Path,
-    mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<PathBuf, String> {
+    mut download: impl FnMut(&str) -> Result<Vec<u8>, UpdateError>,
+) -> Result<PathBuf, UpdateError> {
     let name = release.setup_name();
     // Resolve both files before downloading either.
     let url = release.asset_url(&name)?;
     let sums = download(release.asset_url("SHA256SUMS.txt")?)?;
-    let sums = String::from_utf8(sums).map_err(|e| e.to_string())?;
+    let sums = String::from_utf8(sums).map_err(|e| UpdateError::Download(e.to_string()))?;
     let bytes = download(url)?;
     verify(&name, &bytes, &parse_sums(&sums))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the update: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| UpdateError::Save(e.to_string()))?;
     let path = dir.join(&name);
-    std::fs::write(&path, bytes).map_err(|e| format!("Couldn't save the update: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| UpdateError::Save(e.to_string()))?;
     Ok(path)
 }
 
-fn verify(asset: &str, bytes: &[u8], sums: &[(&str, &str)]) -> Result<(), String> {
+fn verify(asset: &str, bytes: &[u8], sums: &[(&str, &str)]) -> Result<(), UpdateError> {
     let expected = sums
         .iter()
         .find(|(name, _)| *name == asset)
         .map(|(_, hash)| *hash)
-        .ok_or_else(|| {
-            format!("SHA256SUMS.txt has no checksum for {asset}. Nothing was changed.")
+        .ok_or_else(|| UpdateError::NoChecksum {
+            asset: asset.to_owned(),
         })?;
     if !sha256_hex(bytes).eq_ignore_ascii_case(expected) {
-        return Err(format!(
-            "{asset} doesn't match its checksum. Nothing was changed."
-        ));
+        return Err(UpdateError::ChecksumMismatch {
+            asset: asset.to_owned(),
+        });
     }
     Ok(())
 }
 
-fn parse_release(body: &[u8]) -> Result<Release, String> {
-    let json: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|e| format!("Couldn't read the release from GitHub: {e}"))?;
+fn parse_release(body: &[u8]) -> Result<Release, UpdateError> {
+    let json: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| UpdateError::ParseRelease(e.to_string()))?;
     let text = |value: &serde_json::Value, key: &str| {
         value.get(key).and_then(|v| v.as_str()).map(str::to_owned)
     };
-    let tag = text(&json, "tag_name").ok_or("The release from GitHub has no version.")?;
+    let tag = text(&json, "tag_name").ok_or(UpdateError::NoVersion)?;
     let page = text(&json, "html_url").unwrap_or_else(|| RELEASES_PAGE.into());
     let assets = json
         .get("assets")
@@ -297,24 +342,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Requests an https URL and returns the body. WinHTTP follows redirects and uses the system proxy settings.
-fn get(url: &str) -> Result<Vec<u8>, String> {
+fn get(url: &str) -> Result<Vec<u8>, UpdateError> {
     if let Some(path) = url.strip_prefix("file://") {
         // Only reachable through TOUCH_RELEASE_URL, for tests.
         if std::env::var_os("TOUCH_RELEASE_URL").is_some() {
-            return std::fs::read(path).map_err(|e| e.to_string());
+            return std::fs::read(path).map_err(|e| UpdateError::Check(e.to_string()));
         }
     }
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("Only https downloads are allowed.")?;
+    let rest = url.strip_prefix("https://").ok_or(UpdateError::NotHttps)?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let path = if path.is_empty() { "/" } else { path };
     let (host, path) = (wide(host), wide(path));
-    let fail = |step: &str| {
-        format!(
-            "{step} failed: {}",
-            windows::core::Error::from_win32().message()
-        )
+    let fail = |step: ConnectStep| UpdateError::Connect {
+        step,
+        detail: windows::core::Error::from_win32().message(),
     };
 
     struct Handle(*mut core::ffi::c_void);
@@ -338,9 +379,10 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
             0,
         ));
         if session.0.is_null() {
-            return Err(fail("Opening a connection"));
+            return Err(fail(ConnectStep::Open));
         }
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 30_000).map_err(|e| e.to_string())?;
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 30_000)
+            .map_err(|e| UpdateError::Detail(e.to_string()))?;
         let connection = Handle(WinHttpConnect(
             session.0,
             PCWSTR(host.as_ptr()),
@@ -348,7 +390,7 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
             0,
         ));
         if connection.0.is_null() {
-            return Err(fail("Connecting"));
+            return Err(fail(ConnectStep::Connect));
         }
         let request = Handle(WinHttpOpenRequest(
             connection.0,
@@ -360,14 +402,14 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
             WINHTTP_FLAG_SECURE,
         ));
         if request.0.is_null() {
-            return Err(fail("Creating the request"));
+            return Err(fail(ConnectStep::Request));
         }
         let headers: Vec<u16> = "Accept: application/vnd.github+json, application/octet-stream\r\n"
             .encode_utf16()
             .collect();
         WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
             .and_then(|()| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
-            .map_err(|e| format!("The download failed: {}", e.message()))?;
+            .map_err(|e| UpdateError::Download(e.message()))?;
 
         let mut status = 0u32;
         let mut size = size_of::<u32>() as u32;
@@ -379,9 +421,9 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
             &mut size,
             std::ptr::null_mut(),
         )
-        .map_err(|e| e.message())?;
+        .map_err(|e| UpdateError::Detail(e.message()))?;
         if status != 200 {
-            return Err(format!("GitHub returned HTTP {status}."));
+            return Err(UpdateError::Http(status as u16));
         }
 
         let mut body = Vec::new();
@@ -394,7 +436,7 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
                 buffer.len() as u32,
                 &mut read,
             )
-            .map_err(|e| format!("The download failed: {}", e.message()))?;
+            .map_err(|e| UpdateError::Download(e.message()))?;
             if read == 0 {
                 break;
             }
