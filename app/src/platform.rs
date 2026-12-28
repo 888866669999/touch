@@ -60,26 +60,19 @@ pub fn sync_autostart() {
         let _ = key.set_value(VALUE, &command);
     }
 }
-pub fn appearance() -> (bool, u32) {
-    let hk = RegKey::predef(HKEY_CURRENT_USER);
-    let light = hk
+/// Whether the Windows app theme is light. The app palette follows this; `TRACKPAD_GESTURES_THEME=light|dark`
+/// overrides it for screenshots and manual testing.
+pub fn appearance() -> bool {
+    let light = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
         .unwrap_or(1)
         != 0;
-    let abgr = hk
-        .open_subkey(r"Software\Microsoft\Windows\DWM")
-        .and_then(|k| k.get_value::<u32, _>("AccentColor"))
-        .unwrap_or(0xffc06700);
-    let light = match std::env::var("TRACKPAD_GESTURES_THEME").as_deref() {
+    match std::env::var("TRACKPAD_GESTURES_THEME").as_deref() {
         Ok("light") => true,
         Ok("dark") => false,
         _ => light,
-    };
-    (
-        light,
-        ((abgr & 255) << 16) | (abgr & 0xff00) | ((abgr >> 16) & 255),
-    )
+    }
 }
 
 #[cfg(test)]

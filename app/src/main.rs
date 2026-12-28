@@ -6,6 +6,7 @@ mod i18n;
 mod ipc;
 mod platform;
 mod settings;
+mod theme;
 mod ui;
 mod update;
 pub use settings::AppEvent;

@@ -12,6 +12,14 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   settings. (#9, by @888866669999)
 - **Vertical scroll** as a continuous action for edges and twists, next to horizontal scroll. (#9, by @888866669999)
 
+### Changed
+
+- New "Claude" look for the settings window: warm neutral surfaces, a terracotta accent, softer rounded cards and
+  clearer type hierarchy, in a light and a dark palette that follow the Windows app theme. The accent no longer
+  copies the Windows accent colour. Switching between light and dark eases over 180 ms (accents 120 ms), and
+  changing the selected gesture or page fades the editor in over 140 ms. Feature branch `feat/claude-theme`, kept on
+  the fork and not sent upstream. (by @888866669999)
+
 ### Fixed
 
 - **Start with Windows** works again after the Touch folder is moved: if the program it points at is gone, Touch

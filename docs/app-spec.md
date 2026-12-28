@@ -225,6 +225,18 @@ One window (~900x640, resizable, follows the Windows light/dark theme, Mica if G
   A Windows display language of Simplified Chinese selects 简体中文; anything else, including Traditional Chinese,
   selects English. Catalogue ids (trigger, preset and adjust target names, group names) are the same in every
   language; the app translates them by id.
+- Visual design ("Claude" style): a warm neutral palette (canvas, surface, sunken surfaces) with a terracotta accent,
+  defined as light and dark token sets in `app/src/theme.rs` (`ThemeTokens`, `LIGHT`, `DARK`) and copied into
+  `gpui_component::Theme` so Button, Switch, Slider and Input follow. The accent is always the terracotta orange
+  (`#D97757` light, `#E08B6C` dark); the Windows accent colour is not read. The palette follows Windows'
+  `AppsUseLightTheme` (`platform::appearance()`), overridable with `TRACKPAD_GESTURES_THEME=light|dark` for
+  screenshots; there is no separate theme setting in `ui.json`.
+- Theme transition: when the Windows light/dark value changes, the window eases from the old palette to the new
+  one over 180 ms (`cubic-bezier(0.4, 0, 0.2, 1)`) for surfaces, text and borders, with accents on a faster 120 ms
+  decelerate curve (`cubic-bezier(0.2, 0, 0, 1)`), driven by a 16 ms frame loop (`cx.spawn` + timer + `notify`) that
+  rewrites the global gpui-component colours each frame (`Theme::change` is called only once, at the start, since it
+  resets colours). Changing the selected gesture or page fades the editor content in over 140 ms
+  (`cubic-bezier(0, 0, 0.2, 1)`). The gesture firing flash stays at 650 ms.
 - Changes save immediately (no Save button) and are pushed to the engine.
 
 Tray: left-click opens settings; menu: Settings, Pause gestures (checkable), Start with Windows (checkable), Quit.

@@ -2,6 +2,7 @@ use crate::i18n::{
     self, Failure, Key, Lang, LanguagePref, UiPrefs, adjust_label, tr, trigger_description,
     trigger_group, trigger_label,
 };
+use crate::theme::{self, ThemeTokens};
 use gestures_engine::Action;
 use gestures_engine::*;
 use gpui::{prelude::*, *};
@@ -22,10 +23,11 @@ pub struct Model {
     pub warning: Option<Failure>,
     pub lang: Lang,
     pub pref: LanguagePref,
+    /// Whether the Windows app theme is light; the palette follows it.
+    pub light: bool,
     pub autostart: bool,
     pub update: Update,
     pub check_updates: bool,
-    pub appearance: (bool, u32),
     pub conflicts: Vec<Conflict>,
     pub events: async_channel::Sender<crate::AppEvent>,
     pub flash: Option<(String, Instant)>,
@@ -179,7 +181,6 @@ impl Model {
     }
     pub fn refresh_platform(&mut self) {
         self.autostart = crate::platform::autostart();
-        self.appearance = crate::platform::appearance();
         self.conflicts = windows_conflicts(&self.config);
         let _ = self.events.try_send(crate::AppEvent::Refresh);
     }
@@ -195,6 +196,12 @@ impl Model {
         self.writer.write(self.config.clone());
     }
 }
+/// A light/dark switch that is being blended over `theme::THEME_MS`.
+struct ThemeTransition {
+    from_light: bool,
+    to_light: bool,
+    started: Instant,
+}
 pub struct Settings {
     model: Rc<RefCell<Model>>,
     selected: String,
@@ -205,6 +212,8 @@ pub struct Settings {
     fields: Vec<Entity<InputState>>,
     slider: Entity<SliderState>,
     editor_scroll: ScrollHandle,
+    transition: Option<ThemeTransition>,
+    content_fade: Option<Instant>,
     subscriptions: Vec<Subscription>,
 }
 impl Settings {
@@ -225,6 +234,8 @@ impl Settings {
             fields,
             slider,
             editor_scroll: ScrollHandle::new(),
+            transition: None,
+            content_fade: None,
             subscriptions: vec![],
         };
         for i in 0..3 {
@@ -258,11 +269,138 @@ impl Settings {
             }));
         this.subscriptions
             .push(cx.observe_window_appearance(w, |this, _, cx| {
-                this.model.borrow_mut().appearance = crate::platform::appearance();
-                cx.notify();
+                let light = crate::platform::appearance();
+                this.set_light(light, cx);
             }));
         this.sync_fields(w, cx);
         this
+    }
+    /// Follows the Windows light/dark theme. A change mid-run starts a blended transition instead of
+    /// snapping, so the palette eases from the old one to the new one over `theme::THEME_MS`.
+    fn set_light(&mut self, light: bool, cx: &mut Context<Self>) {
+        let previous = {
+            let mut model = self.model.borrow_mut();
+            let previous = model.light;
+            model.light = light;
+            previous
+        };
+        if previous == light {
+            cx.notify();
+            return;
+        }
+        // Reverse mid-flight from what is on screen now; otherwise start from the old static palette.
+        let from_light = !light;
+        self.transition = Some(ThemeTransition {
+            from_light,
+            to_light: light,
+            started: Instant::now(),
+        });
+        let mode = if light {
+            gpui_component::ThemeMode::Light
+        } else {
+            gpui_component::ThemeMode::Dark
+        };
+        if cx.global::<gpui_component::Theme>().mode != mode {
+            gpui_component::Theme::change(mode, None, cx);
+        }
+        self.apply_transition_frame(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = this.update(cx, |this, cx| this.apply_transition_frame(cx));
+                if done.is_err() || matches!(done, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+    /// Advances the running transition by one frame: writes the blended palette into the global
+    /// gpui-component theme (so Button, Switch, Slider and Input blend with everything else) and asks
+    /// for a redraw. Returns `true` once the transition has finished.
+    fn apply_transition_frame(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(tr) = &self.transition else {
+            return true;
+        };
+        let elapsed = tr.started.elapsed().as_secs_f32() * 1000.;
+        let t = (elapsed / theme::THEME_MS).clamp(0., 1.);
+        let from = theme::for_light(tr.from_light);
+        let to = theme::for_light(tr.to_light);
+        let tokens = if t >= 1. {
+            to
+        } else {
+            theme::blended(from, to, t)
+        };
+        theme::apply_global(cx, &tokens);
+        if t >= 1. {
+            self.transition = None;
+            true
+        } else {
+            cx.notify();
+            false
+        }
+    }
+    /// The palette to paint this frame: the static one when no transition is running, the blend of
+    /// the two while it is.
+    fn tokens(&self) -> ThemeTokens {
+        match &self.transition {
+            Some(tr) => {
+                let elapsed = tr.started.elapsed().as_secs_f32() * 1000.;
+                let t = (elapsed / theme::THEME_MS).clamp(0., 1.);
+                theme::blended(
+                    theme::for_light(tr.from_light),
+                    theme::for_light(tr.to_light),
+                    t,
+                )
+            }
+            None => theme::for_light(self.model.borrow().light),
+        }
+    }
+    /// Restarts the short content fade when the visible page or selected gesture changes; a small
+    /// timer loop asks for redraws until it has finished.
+    fn fade_content(&mut self, cx: &mut Context<Self>) {
+        if self
+            .content_fade
+            .is_some_and(|started| started.elapsed().as_millis() < theme::TAB_FADE_MS as u128)
+        {
+            return;
+        }
+        self.content_fade = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = this.update(cx, |this, cx| {
+                    let finished = this.content_fade.is_none_or(|started| {
+                        started.elapsed().as_millis() >= theme::TAB_FADE_MS as u128
+                    });
+                    if finished {
+                        this.content_fade = None;
+                    }
+                    cx.notify();
+                    finished
+                });
+                if done.is_err() || matches!(done, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    /// How visible the editor content is during the 140 ms fade after a page change (1 when idle).
+    fn content_opacity(&self) -> f32 {
+        match self.content_fade {
+            Some(started) if started.elapsed().as_millis() < theme::TAB_FADE_MS as u128 => {
+                let t = started.elapsed().as_secs_f32() * 1000. / theme::TAB_FADE_MS;
+                theme::ease_decelerate(t)
+            }
+            Some(_) => 1.0,
+            None => 1.0,
+        }
     }
     fn sync_fields(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let a = self.action();
@@ -372,44 +510,22 @@ fn caption(lang: Lang, a: &Action) -> String {
     }
 }
 impl Render for Settings {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (light, accent) = self.model.borrow().appearance;
-        let (bg, card, fg, muted, line) = if light {
-            (0xf3f3f3, 0xffffff, 0x202020, 0x666666, 0xdddddd)
-        } else {
-            (0x202020, 0x2b2b2b, 0xf5f5f5, 0xb6b6b6, 0x444444)
-        };
-        let mode = if light {
-            gpui_component::ThemeMode::Light
-        } else {
-            gpui_component::ThemeMode::Dark
-        };
-        if cx.global::<gpui_component::Theme>().mode != mode {
-            gpui_component::Theme::change(mode, Some(w), cx);
-        }
-        let primary: Hsla = rgb(accent).into();
-        let control: Hsla = rgb(if light { 0xffffff } else { 0x383838 }).into();
-        if cx.global::<gpui_component::Theme>().colors.primary != primary
-            || cx.global::<gpui_component::Theme>().colors.background != control
-        {
-            let colors = &mut cx.global_mut::<gpui_component::Theme>().colors;
-            colors.background = control;
-            colors.foreground = rgb(fg).into();
-            colors.border = rgb(line).into();
-            colors.input = rgb(line).into();
-            colors.secondary = control;
-            colors.secondary_foreground = rgb(fg).into();
-            colors.secondary_hover = rgb(if light { 0xf0f0f0 } else { 0x454545 }).into();
-            colors.secondary_active = rgb(if light { 0xe5e5e5 } else { 0x4b4b4b }).into();
-            colors.slider_bar = primary;
-            colors.slider_thumb = rgb(0xffffff).into();
-            colors.switch_thumb = rgb(0xffffff).into();
-            colors.primary = primary;
-            colors.primary_hover = primary;
-            colors.primary_active = primary;
-            colors.primary_foreground =
-                rgb(if primary.l > 0.6 { 0x101010 } else { 0xffffff }).into();
-        }
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // During a theme switch this is the blended palette for this frame; otherwise the static one.
+        let t = self.tokens();
+        let content_opacity = self.content_opacity();
+        let bg = t.canvas.hsla();
+        let card = t.surface.hsla();
+        let fg = t.ink.hsla();
+        let muted = t.ink_secondary.hsla();
+        let faint = t.ink_tertiary.hsla();
+        let line = t.border.hsla();
+        let sunken = t.sunken.hsla();
+        let accent = t.accent.hsla();
+        let accent_tint = t.accent_tint.hsla();
+        let accent_ring = t.accent_ring.hsla();
+        let on_accent = t.on_accent.hsla();
+        let hover_bg = t.hover.hsla();
         let selected_action = self.action();
         let model = self.model.borrow();
         let lang = model.lang;
@@ -424,15 +540,19 @@ impl Render for Settings {
             .flex_col()
             .gap_1()
             .p_3()
+            .bg(bg)
             .border_r_1()
-            .border_color(rgb(line));
+            .border_color(line);
         nav = nav.child(
             Button::new("general")
                 .outline()
                 .selected(self.general)
                 .when(self.general, |b| {
-                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                    b.border_color(accent_ring)
+                        .bg(accent_tint)
+                        .text_color(on_accent)
                 })
+                .when(!self.general, |b| b.bg(sunken).text_color(fg))
                 .label(if matches!(model.update, Update::Available { .. }) {
                     tr(lang, Key::GeneralSettingsUpdate)
                 } else {
@@ -441,18 +561,23 @@ impl Render for Settings {
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.general = true;
                     s.editor_scroll.set_offset(point(px(0.), px(0.)));
+                    s.fade_content(cx);
                     cx.notify();
                 })),
         );
         for group in unique_groups(triggers().iter().map(|t| t.group)) {
             let title = trigger_group(lang, group);
-            nav = nav.child(div().mt_3().text_xs().text_color(rgb(muted)).child(
-                if lang == Lang::En {
-                    title.to_uppercase()
-                } else {
-                    title.to_owned()
-                },
-            ));
+            nav = nav.child(
+                div()
+                    .mt_3()
+                    .text_xs()
+                    .text_color(faint)
+                    .child(if lang == Lang::En {
+                        title.to_uppercase()
+                    } else {
+                        title.to_owned()
+                    }),
+            );
             for t in triggers().iter().filter(|t| t.group == group) {
                 let id = t.id;
                 let selected = !self.general && self.selected == id;
@@ -463,16 +588,15 @@ impl Render for Settings {
                     .w(px(40.))
                     .flex_shrink_0()
                     .h(px(30.))
-                    .rounded_md()
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(accent))
+                    .border_color(accent.opacity(0.55))
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap(px(2.));
                 for _ in 0..t.fingers {
-                    diagram =
-                        diagram.child(div().w(px(4.)).h(px(8.)).rounded_full().bg(rgb(accent)));
+                    diagram = diagram.child(div().w(px(4.)).h(px(8.)).rounded_full().bg(accent));
                 }
                 if id.starts_with("edge_") {
                     diagram = diagram.child(
@@ -482,11 +606,11 @@ impl Render for Settings {
                             "edge_top" => div().absolute().top_0().left_0().w(px(38.)).h(px(3.)),
                             _ => div().absolute().bottom_0().left_0().w(px(38.)).h(px(3.)),
                         }
-                        .bg(rgb(accent)),
+                        .bg(accent),
                     );
                 }
                 if id.starts_with("corner_") {
-                    let zone = div().absolute().size(px(9.)).rounded_sm().bg(rgb(accent));
+                    let zone = div().absolute().size(px(9.)).rounded(px(3.)).bg(accent);
                     let zone = if id.contains("top") {
                         zone.top_0()
                     } else {
@@ -505,17 +629,13 @@ impl Render for Settings {
                         .h(px(60.))
                         .flex_shrink_0()
                         .relative()
-                        .rounded_lg()
+                        .rounded(px(10.))
                         .p_2()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .bg(rgb(if selected {
-                            if light { 0xe7e7e7 } else { 0x333333 }
-                        } else {
-                            bg
-                        }))
-                        .hover(|s| s.bg(rgb(if light { 0xeaeaea } else { 0x303030 })))
+                        .bg(if selected { accent_tint } else { bg })
+                        .hover(move |s| s.bg(if selected { accent_tint } else { hover_bg }))
                         .child(
                             div()
                                 .absolute()
@@ -524,15 +644,15 @@ impl Render for Settings {
                                 .w(px(3.))
                                 .h(px(28.))
                                 .rounded_full()
-                                .bg(rgb(accent))
+                                .bg(accent_ring)
                                 .opacity(if selected { 1. } else { 0. }),
                         )
                         .child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded_lg()
-                                .bg(rgb(accent))
+                                .rounded(px(10.))
+                                .bg(accent)
                                 .opacity(if flash {
                                     self.model
                                         .borrow()
@@ -550,19 +670,41 @@ impl Render for Settings {
                         .cursor_pointer()
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.editor_scroll.set_offset(point(px(0.), px(0.)));
+                            let changed = s.general || s.selected != id;
                             s.selected = id.into();
                             s.general = false;
                             s.recording = false;
                             s.sync_fields(w, cx);
+                            if changed {
+                                s.fade_content(cx);
+                            }
                             cx.notify();
                         }))
                         .child(diagram.relative())
-                        .child(div().flex().flex_col().child(trigger_label(lang, t)).child(
-                            div().text_xs().text_color(rgb(muted)).child(caption(
-                                lang,
-                                config.bindings.get(id).unwrap_or(&Action::None),
-                            )),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected { on_accent } else { fg })
+                                        .child(trigger_label(lang, t)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if selected {
+                                            on_accent.opacity(0.75)
+                                        } else {
+                                            muted
+                                        })
+                                        .child(caption(
+                                            lang,
+                                            config.bindings.get(id).unwrap_or(&Action::None),
+                                        )),
+                                ),
+                        ),
                 );
             }
         }
@@ -575,17 +717,15 @@ impl Render for Settings {
             .p_6()
             .flex()
             .flex_col()
-            .gap_3()
-            .min_w_0();
+            .gap(px(20.))
+            .min_w_0()
+            .bg(card)
+            .opacity(content_opacity);
         if self.general {
             panel = panel
                 .child(div().text_2xl().child(tr(lang, Key::General)))
-                .child(
-                    div()
-                        .text_color(rgb(muted))
-                        .child(tr(lang, Key::GeneralTagline)),
-                );
-            panel = panel.child(self.updates_card(&model, card, line, muted, cx));
+                .child(div().text_color(muted).child(tr(lang, Key::GeneralTagline)));
+            panel = panel.child(self.updates_card(&model, t, cx));
             for (id, label, description, on) in [
                 (
                     "enabled",
@@ -602,7 +742,7 @@ impl Render for Settings {
                 ),
             ] {
                 panel = panel.child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(tr(lang, label), tr(lang, description), muted))
                         .child(Switch::new(id).checked(on).on_click(cx.listener(
                             move |s, _, _, cx| {
@@ -627,17 +767,24 @@ impl Render for Settings {
                 ),
             ] {
                 panel = panel.child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(tr(lang, label), tr(lang, description), muted))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(format!("{value:.1} mm"))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(format!("{value:.1} mm")),
+                                )
                                 .children([-1., 1.].into_iter().enumerate().map(|(i, delta)| {
                                     Button::new((id, i))
                                         .outline()
+                                        .bg(sunken)
+                                        .text_color(fg)
+                                        .border_color(t.border_strong.hsla())
                                         .label(if delta < 0. { "-" } else { "+" })
                                         .on_click(cx.listener(move |s, _, _, cx| {
                                             let mut m = s.model.borrow_mut();
@@ -656,7 +803,7 @@ impl Render for Settings {
             }
             panel = panel
                 .child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::StartWithWindows),
                             tr(lang, Key::StartWithWindowsDesc),
@@ -681,7 +828,7 @@ impl Render for Settings {
                         )),
                 )
                 .child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::CheckUpdates),
                             tr(lang, Key::CheckUpdatesDesc),
@@ -697,7 +844,7 @@ impl Render for Settings {
                         ),
                 )
                 .child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::Language),
                             tr(lang, Key::LanguageDesc),
@@ -710,7 +857,12 @@ impl Render for Settings {
                                 .flex_shrink_0()
                                 .justify_end()
                                 .items_center()
-                                .gap_2()
+                                .gap_1()
+                                .p(px(3.))
+                                .rounded(px(10.))
+                                .bg(sunken)
+                                .border_1()
+                                .border_color(line)
                                 .children(
                                     [
                                         (LanguagePref::System, tr(lang, Key::FollowSystemLanguage)),
@@ -726,8 +878,14 @@ impl Render for Settings {
                                                 .outline()
                                                 .selected(selected)
                                                 .when(selected, |b| {
-                                                    b.border_color(rgb(accent))
-                                                        .bg(rgba((accent << 8) | 0x1f))
+                                                    b.border_color(accent_ring)
+                                                        .bg(accent_tint)
+                                                        .text_color(on_accent)
+                                                })
+                                                .when(!selected, |b| {
+                                                    b.border_color(sunken)
+                                                        .bg(sunken)
+                                                        .text_color(muted)
                                                 })
                                                 .label(label)
                                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -740,7 +898,7 @@ impl Render for Settings {
                         ),
                 )
                 .child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::RestoreDefaults),
                             tr(lang, Key::RestoreDefaultsDesc),
@@ -759,7 +917,7 @@ impl Render for Settings {
                         ),
                 )
                 .child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::Configuration),
                             tr(lang, Key::ConfigurationDesc),
@@ -774,66 +932,77 @@ impl Render for Settings {
                                 }),
                         ),
                 )
-                .child(concat!("Touch ", env!("CARGO_PKG_VERSION")));
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(faint)
+                        .child(concat!("Touch ", env!("CARGO_PKG_VERSION"))),
+                );
         } else {
-            let t = triggers().iter().find(|t| t.id == self.selected).unwrap();
-            let group = trigger_group(lang, t.group);
+            let item = triggers()
+                .iter()
+                .find(|item| item.id == self.selected)
+                .unwrap();
+            let group = trigger_group(lang, item.group);
             panel = panel
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(muted))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(faint)
                         .child(if lang == Lang::En {
                             group.to_uppercase()
                         } else {
                             group.to_owned()
                         }),
                 )
-                .child(div().text_2xl().child(trigger_label(lang, t)))
+                .child(div().text_2xl().child(trigger_label(lang, item)))
                 .child(
                     div()
-                        .text_color(rgb(muted))
-                        .child(trigger_description(lang, t)),
+                        .text_color(muted)
+                        .child(trigger_description(lang, item)),
                 );
-            if config.drag3 && (t.id.starts_with("swipe3") || t.id == "tap3") {
+            if config.drag3 && (item.id.starts_with("swipe3") || item.id == "tap3") {
                 panel = panel.child(tr(lang, Key::DisabledByDrag));
             }
             for conflict in model
                 .conflicts
                 .iter()
-                .filter(|c| t.id.starts_with(c.trigger_prefix))
+                .filter(|c| item.id.starts_with(c.trigger_prefix))
             {
                 panel = panel.child(
                     div()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(rgb(if light { 0xfff4ce } else { 0x493c20 }))
+                        .p_4()
+                        .rounded(px(14.))
+                        .bg(t.warning_bg.hsla())
                         .flex()
                         .flex_col()
                         .gap_3()
                         .border_1()
-                        .border_color(rgb(if light { 0xe6d9a8 } else { 0x6a5932 }))
+                        .border_color(t.warning_border.hsla())
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.warning_ink.hsla())
                                 .child(tr(lang, Key::ConflictTitle)),
                         )
-                        .child(div().text_sm().child(i18n::conflict_body(
-                            lang,
-                            conflict.trigger_prefix,
-                            &conflict.message,
-                        )))
+                        .child(div().text_sm().text_color(t.warning_ink.hsla()).child(
+                            i18n::conflict_body(lang, conflict.trigger_prefix, &conflict.message),
+                        ))
                         .child(
                             Button::new("windows-settings")
                                 .outline()
+                                .bg(card)
+                                .text_color(fg)
+                                .border_color(t.warning_border.hsla())
                                 .label(tr(lang, Key::OpenTouchpadSettings))
                                 .on_click(|_, _, cx| cx.open_url("ms-settings:devices-touchpad")),
                         ),
                 );
             }
-            if !t.continuous {
+            if !item.continuous {
                 panel = panel.child(
-                    setting_card(card, line)
+                    setting_card(t)
                         .child(setting_text(
                             tr(lang, Key::Action),
                             &caption(lang, &selected_action),
@@ -857,15 +1026,20 @@ impl Render for Settings {
                         ),
                 );
             }
-            if t.continuous {
+            if item.continuous {
                 let mut targets = div().flex().flex_wrap().gap_2().child(
                     Button::new("unbound")
                         .w(px(148.))
                         .h(px(38.))
                         .outline()
+                        .bg(sunken)
+                        .text_color(fg)
+                        .border_color(t.border.hsla())
                         .selected(matches!(selected_action, Action::None))
                         .when(matches!(selected_action, Action::None), |b| {
-                            b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                            b.border_color(accent_ring)
+                                .bg(accent_tint)
+                                .text_color(on_accent)
                         })
                         .label(tr(lang, Key::NotAssigned))
                         .on_click(cx.listener(|s, _, w, cx| s.bind(Action::None, w, cx))),
@@ -876,9 +1050,14 @@ impl Render for Settings {
                     targets = targets.child(
                         Button::new(target)
                             .outline()
+                            .bg(sunken)
+                            .text_color(fg)
+                            .border_color(t.border.hsla())
                             .selected(selected)
                             .when(selected, |b| {
-                                b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                b.border_color(accent_ring)
+                                    .bg(accent_tint)
+                                    .text_color(on_accent)
                             })
                             .w(px(148.))
                             .h(px(38.))
@@ -918,14 +1097,19 @@ impl Render for Settings {
                     div()
                         .flex_shrink_0()
                         .p_4()
-                        .rounded_lg()
+                        .rounded(px(14.))
                         .border_1()
-                        .border_color(rgb(line))
-                        .bg(rgb(card))
+                        .border_color(line)
+                        .bg(card)
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(tr(lang, Key::AdjustAction))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(tr(lang, Key::AdjustAction)),
+                        )
                         .child(targets),
                 );
                 if let Action::Adjust {
@@ -937,25 +1121,25 @@ impl Render for Settings {
                     let info = adjust_info(&target);
                     let unit = i18n::unit_label(
                         lang,
-                        if t.id == "twist4" {
+                        if item.id == "twist4" {
                             "degrees"
                         } else {
                             info.unit
                         },
                     );
-                    let hint = if t.id == "twist4" {
+                    let hint = if item.id == "twist4" {
                         i18n::quarter_turn_hint(lang, 90. / step)
                     } else if matches!(target, AdjustTarget::Brightness) {
                         i18n::percent_hint(lang, 10. / step)
                     } else {
                         i18n::steps_hint(lang, 10. / step)
                     };
-                    let (min, max, _) = step_range(&target, t.id);
+                    let (min, max, _) = step_range(&target, item.id);
                     let min = min.min(step as f32);
                     let max = max.max(step as f32);
                     panel = panel
                         .child(
-                            setting_card(card, line)
+                            setting_card(t)
                                 .child(setting_text(tr(lang, Key::StepDistance), &hint, muted))
                                 .child(
                                     div()
@@ -976,14 +1160,14 @@ impl Render for Settings {
                                                 .flex()
                                                 .justify_between()
                                                 .text_xs()
-                                                .text_color(rgb(muted))
+                                                .text_color(faint)
                                                 .child(format!("{min} {unit}"))
                                                 .child(format!("{max} {unit}")),
                                         ),
                                 ),
                         )
                         .child(
-                            setting_card(card, line)
+                            setting_card(t)
                                 .child(setting_text(
                                     tr(lang, Key::ReverseDirection),
                                     tr(lang, Key::ReverseDirectionDesc),
@@ -1027,9 +1211,14 @@ impl Render for Settings {
                         .child(
                             Button::new("none")
                                 .outline()
+                                .bg(sunken)
+                                .text_color(fg)
+                                .border_color(t.border.hsla())
                                 .selected(matches!(selected_action, Action::None))
                                 .when(matches!(selected_action, Action::None), |b| {
-                                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                    b.border_color(accent_ring)
+                                        .bg(accent_tint)
+                                        .text_color(on_accent)
                                 })
                                 .label(tr(lang, Key::NotAssigned))
                                 .on_click(cx.listener(|s, _, w, cx| s.bind(Action::None, w, cx))),
@@ -1037,9 +1226,14 @@ impl Render for Settings {
                         .child(
                             Button::new("keys")
                                 .outline()
+                                .bg(sunken)
+                                .text_color(fg)
+                                .border_color(t.border.hsla())
                                 .selected(matches!(selected_action, Action::Keys { .. }))
                                 .when(matches!(selected_action, Action::Keys { .. }), |b| {
-                                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                    b.border_color(accent_ring)
+                                        .bg(accent_tint)
+                                        .text_color(on_accent)
                                 })
                                 .label(tr(lang, Key::CustomKeys))
                                 .on_click(cx.listener(|s, _, w, cx| {
@@ -1055,9 +1249,14 @@ impl Render for Settings {
                         .child(
                             Button::new("launch")
                                 .outline()
+                                .bg(sunken)
+                                .text_color(fg)
+                                .border_color(t.border.hsla())
                                 .selected(matches!(selected_action, Action::Launch { .. }))
                                 .when(matches!(selected_action, Action::Launch { .. }), |b| {
-                                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                    b.border_color(accent_ring)
+                                        .bg(accent_tint)
+                                        .text_color(on_accent)
                                 })
                                 .label(tr(lang, Key::LaunchApp))
                                 .on_click(cx.listener(|s, _, w, cx| {
@@ -1074,9 +1273,14 @@ impl Render for Settings {
                         .child(
                             Button::new("url")
                                 .outline()
+                                .bg(sunken)
+                                .text_color(fg)
+                                .border_color(t.border.hsla())
                                 .selected(matches!(selected_action, Action::Url { .. }))
                                 .when(matches!(selected_action, Action::Url { .. }), |b| {
-                                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                    b.border_color(accent_ring)
+                                        .bg(accent_tint)
+                                        .text_color(on_accent)
                                 })
                                 .label(tr(lang, Key::OpenUrl))
                                 .on_click(cx.listener(|s, _, w, cx| {
@@ -1163,16 +1367,17 @@ impl Render for Settings {
                         div()
                             .mt_3()
                             .text_sm()
-                            .text_color(rgb(muted))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(faint)
                             .child(i18n::preset_group(lang, group)),
                     );
                     let mut buttons = div()
                         .flex_shrink_0()
-                        .p_3()
-                        .bg(rgb(card))
+                        .p_4()
+                        .bg(card)
                         .border_1()
-                        .border_color(rgb(line))
-                        .rounded_lg()
+                        .border_color(line)
+                        .rounded(px(14.))
                         .flex()
                         .flex_wrap()
                         .gap_2();
@@ -1182,9 +1387,14 @@ impl Render for Settings {
                         buttons = buttons.child(
                             Button::new(name)
                                 .outline()
+                                .bg(sunken)
+                                .text_color(fg)
+                                .border_color(t.border.hsla())
                                 .selected(selected)
                                 .when(selected, |b| {
-                                    b.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x1f))
+                                    b.border_color(accent_ring)
+                                        .bg(accent_tint)
+                                        .text_color(on_accent)
                                 })
                                 .small()
                                 .label(i18n::preset_label(lang, p))
@@ -1202,8 +1412,8 @@ impl Render for Settings {
             .size_full()
             .font_family("Segoe UI Variable")
             .text_size(px(14.))
-            .text_color(rgb(fg))
-            .bg(rgb(bg))
+            .text_color(fg)
+            .bg(bg)
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -1263,9 +1473,16 @@ impl Render for Settings {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .bg(card)
                     .border_b_1()
-                    .border_color(rgb(line))
-                    .child(div().text_lg().child(crate::PRODUCT_NAME))
+                    .border_color(line)
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(crate::PRODUCT_NAME),
+                    )
                     .child(
                         Switch::new("global-enabled")
                             .checked(config.enabled)
@@ -1283,10 +1500,18 @@ impl Render for Settings {
             .child(div().flex().flex_1().min_h_0().child(nav).child(panel))
             .child(
                 div()
+                    .h(px(34.))
                     .px_6()
-                    .py_2()
+                    .flex()
+                    .items_center()
+                    .bg(card)
+                    .border_t_1()
+                    .border_color(line)
                     .text_xs()
-                    .text_color(rgb(muted))
+                    .text_color(match warning {
+                        Some(_) => t.danger.hsla(),
+                        None => muted,
+                    })
                     .child(match warning {
                         Some(warning) => warning.text(lang),
                         None => tr(lang, Key::ChangesSaved).to_owned(),
@@ -1298,16 +1523,10 @@ impl Render for Settings {
 impl Settings {
     /// The Updates card at the top of General: the installed version, what the last check found, and the
     /// buttons that go with it.
-    fn updates_card(
-        &self,
-        model: &Model,
-        card: u32,
-        line: u32,
-        muted: u32,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn updates_card(&self, model: &Model, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
         let current = env!("CARGO_PKG_VERSION");
         let lang = model.lang;
+        let muted = t.ink_secondary.hsla();
         let description = match &model.update {
             Update::Idle => i18n::update_idle(lang, current),
             Update::Checking => tr(lang, Key::CheckingForUpdates).to_owned(),
@@ -1373,7 +1592,7 @@ impl Settings {
                 );
             }
         }
-        setting_card(card, line)
+        setting_card(t)
             .child(setting_text(title, &description, muted))
             .child(buttons)
     }
@@ -1389,7 +1608,7 @@ fn unique_groups(items: impl Iterator<Item = &'static str>) -> Vec<&'static str>
     groups
 }
 
-fn setting_card(card: u32, line: u32) -> Div {
+fn setting_card(t: ThemeTokens) -> Div {
     div()
         .w_full()
         .flex_shrink_0()
@@ -1398,27 +1617,27 @@ fn setting_card(card: u32, line: u32) -> Div {
         .justify_between()
         .gap_4()
         .p_4()
-        .rounded_lg()
-        .bg(rgb(card))
+        .rounded(px(14.))
+        .bg(t.surface.hsla())
         .border_1()
-        .border_color(rgb(line))
+        .border_color(t.border.hsla())
 }
-fn setting_text(title: &str, description: &str, muted: u32) -> Div {
+fn setting_text(title: &str, description: &str, muted: Hsla) -> Div {
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(3.))
         .child(
             div()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(title.to_owned()),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(muted))
+                .text_color(muted)
                 .child(description.to_owned()),
         )
 }

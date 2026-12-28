@@ -1,6 +1,7 @@
 //! The settings window (`touch.exe --settings`). It edits the config file and tells the agent to reload it;
 //! the process exits when the window closes.
 use crate::i18n::{self, Failure, UiPrefs};
+use crate::theme;
 use crate::{PRODUCT_NAME, ipc, platform, ui};
 use gestures_engine::{load_config_detailed, triggers};
 use gpui::*;
@@ -46,7 +47,16 @@ pub fn run() {
     };
     Application::new().run(|cx| {
         gpui_component::init(cx);
-        cx.global_mut::<gpui_component::Theme>().font_family = "Segoe UI Variable".into();
+        let light = platform::appearance();
+        {
+            let theme = cx.global_mut::<gpui_component::Theme>();
+            theme.font_family = "Segoe UI Variable".into();
+            theme::for_light(light).apply(theme);
+        }
+        if !light {
+            gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+            theme::for_light(false).apply(cx.global_mut::<gpui_component::Theme>());
+        }
         let (config, issue) = load_config_detailed();
         let prefs = UiPrefs::load();
         let lang = i18n::resolve(prefs.language, i18n::system_langid());
@@ -56,11 +66,11 @@ pub fn run() {
             warning: issue.map(Failure::Config),
             lang,
             pref: prefs.language,
+            light,
             flash: None,
             autostart: platform::autostart(),
             update: ui::Update::from_state(&crate::update::State::load()),
             check_updates: crate::update::State::load().check,
-            appearance: (true, 0x0067c0),
             conflicts: Vec::new(),
             events: event_tx.clone(),
             writer: ui::ConfigWriter::new(event_tx.clone()),
