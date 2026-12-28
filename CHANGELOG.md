@@ -11,6 +11,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   else. The settings window and the tray menu switch at once, and the choice is kept in `ui.json` next to your
   settings. (#9, by @888866669999)
 - **Vertical scroll** as a continuous action for edges and twists, next to horizontal scroll.
+- **Start with Windows** keeps working after Touch is moved or rebuilt. The Run entry is rewritten to the running
+  executable at startup, turning the setting on or off in Settings updates the tray menu right away, and path
+  quoting is covered by a test.
 - Internal: the engine reports config problems and update failures as typed values so the UI can translate them.
   (`skip-changelog` for the refactor itself; the visible result is the language setting.)
 

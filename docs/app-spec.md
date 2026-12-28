@@ -142,7 +142,9 @@ fields are ignored; a file that fails to parse is renamed to `config.json.bad` a
 ```
 
 The above is exactly `default_config()` (the defaults a new install gets). Triggers missing from `bindings` are unbound.
-Start-with-Windows is not in this file: it's the `HKCU\...\Run` value, owned by the app.
+Start-with-Windows is not in this file: it's the `HKCU\...\Run` value, owned by the app. The value is
+`"<exe>" --background`; the agent rewrites it at startup if the executable now lives elsewhere, and the tray menu's
+check mark follows changes made in Settings.
 
 ## Engine API (crate `gestures_engine`)
 
