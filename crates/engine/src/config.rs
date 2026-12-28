@@ -50,6 +50,7 @@ pub enum AdjustTarget {
     Brightness,
     Seek,
     ScrollH,
+    ScrollV,
     Zoom,
     Tabs,
     Desktops,
@@ -104,6 +105,7 @@ impl TryFrom<WireAction> for Action {
                     "brightness" => AdjustTarget::Brightness,
                     "seek" => AdjustTarget::Seek,
                     "scroll_h" => AdjustTarget::ScrollH,
+                    "scroll_v" => AdjustTarget::ScrollV,
                     "zoom" => AdjustTarget::Zoom,
                     "tabs" => AdjustTarget::Tabs,
                     "desktops" => AdjustTarget::Desktops,
@@ -415,6 +417,12 @@ pub fn adjust_targets() -> &'static [AdjustInfo] {
         AdjustInfo {
             target: "scroll_h",
             label: "Horizontal scroll",
+            default_step: 3.,
+            unit: "mm",
+        },
+        AdjustInfo {
+            target: "scroll_v",
+            label: "Vertical scroll",
             default_step: 3.,
             unit: "mm",
         },

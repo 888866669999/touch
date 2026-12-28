@@ -846,13 +846,18 @@ fn execute(action: &Action, steps: i32, brightness: &mut Brightness) -> io::Resu
             for _ in 0..steps.unsigned_abs() {
                 match target {
                     AdjustTarget::Brightness => brightness.adjust(if up { 1 } else { -1 })?,
-                    AdjustTarget::ScrollH => {
+                    AdjustTarget::ScrollH | AdjustTarget::ScrollV => {
+                        let flags = if matches!(target, AdjustTarget::ScrollH) {
+                            MOUSEEVENTF_HWHEEL
+                        } else {
+                            MOUSEEVENTF_WHEEL
+                        };
                         send(&[INPUT {
                             r#type: INPUT_MOUSE,
                             Anonymous: INPUT_0 {
                                 mi: MOUSEINPUT {
                                     mouseData: if up { 120 } else { (-120i32) as u32 },
-                                    dwFlags: MOUSEEVENTF_HWHEEL,
+                                    dwFlags: flags,
                                     ..unsafe { zeroed() }
                                 },
                             },

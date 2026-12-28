@@ -41,6 +41,27 @@ fn roundtrip_custom_and_unknown_fields() {
     assert_eq!(serde_json::from_value::<Config>(json).unwrap(), c);
 }
 #[test]
+fn scroll_targets_roundtrip() {
+    let mut c = Config::default();
+    for (target, json) in [
+        (AdjustTarget::ScrollH, "scroll_h"),
+        (AdjustTarget::ScrollV, "scroll_v"),
+    ] {
+        c.bindings.insert(
+            "edge_left".into(),
+            Action::Adjust {
+                target,
+                step: 3.,
+                reverse: false,
+            },
+        );
+        let value = serde_json::to_value(&c).unwrap();
+        assert_eq!(value["bindings"]["edge_left"]["target"], json);
+        assert_eq!(serde_json::from_value::<Config>(value).unwrap(), c);
+    }
+    assert!(adjust_targets().iter().any(|i| i.target == "scroll_v"));
+}
+#[test]
 fn validation() {
     for (id, a) in [
         (

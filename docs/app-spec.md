@@ -107,8 +107,8 @@ Continuous actions: `adjust` with `"target"`, `"step"` (mm per step for edges, d
 
 - `volume` (volume up/down media keys, shows Windows' OSD), `brightness` (WMI, coalesced as in `Brightness.cs`,
   1.5 % per mm by default: one step = 1 %), `seek` (Right/Left arrows), `scroll_h` (horizontal wheel),
-  `zoom` (Ctrl+= / Ctrl+-), `tabs` (next/prev tab), `desktops` (Win+Ctrl+Right/Left), `custom` with
-  `"increase"` and `"decrease"` chords.
+  `scroll_v` (vertical wheel), `zoom` (Ctrl+= / Ctrl+-), `tabs` (next/prev tab), `desktops` (Win+Ctrl+Right/Left),
+  `custom` with `"increase"` and `"decrease"` chords.
 
 A discrete action bound to a continuous trigger isn't allowed (the UI only offers adjust actions there) and vice
 versa.
@@ -156,7 +156,7 @@ pub struct Config { pub version: u32, pub enabled: bool, pub freeze_cursor: bool
                     pub swipe_distance_mm: f64, pub drag3: bool, pub bindings: BTreeMap<String, Action> }
 pub enum Action { None, Preset { name: String }, Keys { keys: String }, Launch { path: String, args: Option<String> },
                   Url { url: String }, Adjust { target: AdjustTarget, step: f64, reverse: bool } }
-pub enum AdjustTarget { Volume, Brightness, Seek, ScrollH, Zoom, Tabs, Desktops,
+pub enum AdjustTarget { Volume, Brightness, Seek, ScrollH, ScrollV, Zoom, Tabs, Desktops,
                         Custom { increase: String, decrease: String } }   // serde: "target": "custom", plus fields
 
 impl Default for Config                       // = default_config()
