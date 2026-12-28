@@ -62,6 +62,9 @@ pub fn run(_instance: ipc::Instance, show_settings: bool) {
         })
         .expect("engine event thread");
 
+    // If Touch was moved or rebuilt while autostart is on, point the Run entry at this executable.
+    platform::sync_autostart();
+
     let menu = Menu::new();
     let mut lang = i18n::current_lang();
     let settings = MenuItem::new(tr(lang, Key::TraySettings), true, None);

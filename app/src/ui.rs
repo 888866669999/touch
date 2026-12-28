@@ -664,12 +664,17 @@ impl Render for Settings {
                         ))
                         .child(Switch::new("autostart").checked(model.autostart).on_click(
                             cx.listener(|s, on, _, cx| {
-                                if let Err(e) = crate::platform::set_autostart(*on) {
-                                    s.model.borrow_mut().warning =
-                                        Some(Failure::Autostart(e.to_string()));
-                                }
+                                let result = crate::platform::set_autostart(*on);
                                 let mut m = s.model.borrow_mut();
                                 m.autostart = crate::platform::autostart();
+                                m.warning = match result {
+                                    Ok(()) => {
+                                        // The agent relabels its tray menu item from the registry.
+                                        crate::ipc::signal(crate::ipc::AGENT_RELOAD);
+                                        None
+                                    }
+                                    Err(e) => Some(Failure::Autostart(e.to_string())),
+                                };
                                 let _ = m.events.try_send(crate::AppEvent::Refresh);
                                 cx.notify();
                             }),
