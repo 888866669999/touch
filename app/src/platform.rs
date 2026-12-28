@@ -32,12 +32,23 @@ pub fn set_autostart(on: bool) -> std::io::Result<()> {
         }
     }
 }
-/// Keeps the Run entry pointing at the executable that is running now, in case the folder was moved or
-/// the app was rebuilt somewhere else. Does nothing when autostart is off.
+/// The executable a Run entry starts: the quoted path, or everything before the first space.
+fn command_exe(command: &str) -> &str {
+    match command.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => command.split(' ').next().unwrap_or(command),
+    }
+}
+/// Points the Run entry at the running executable when the one it names is gone, for example after the
+/// folder was moved. An entry that still works is left alone, so running a second copy (a build from
+/// source, say) doesn't take over autostart. Does nothing when autostart is off.
 pub fn sync_autostart() {
     let Ok(Some(value)) = run_value() else {
         return;
     };
+    if std::path::Path::new(command_exe(&value)).exists() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -83,6 +94,17 @@ mod tests {
         assert_eq!(
             autostart_command(std::path::Path::new(r"D:\touch\touch.exe")),
             r#""D:\touch\touch.exe" --background"#
+        );
+    }
+    #[test]
+    fn command_exe_finds_the_executable() {
+        assert_eq!(
+            command_exe(r#""C:\Program Files\Touch\touch.exe" --background"#),
+            r"C:\Program Files\Touch\touch.exe"
+        );
+        assert_eq!(
+            command_exe(r"D:\touch\touch.exe --background"),
+            r"D:\touch\touch.exe"
         );
     }
 }
