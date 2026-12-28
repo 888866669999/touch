@@ -1,8 +1,11 @@
-use crate::{actions::parse_chord, APP_NAME};
+use crate::{
+    actions::{parse_chord_detailed, ChordError},
+    APP_NAME,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io,
+    fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -483,56 +486,154 @@ impl Default for Config {
         default_config()
     }
 }
+/// One problem `problems` found in a config. `Display` gives the English text `validate` has always
+/// reported; the UI can translate the variant instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    UnsupportedVersion,
+    /// The named field (`edge_width_mm`, `swipe_distance_mm`) must be positive and finite.
+    NotPositive(&'static str),
+    UnknownTrigger(String),
+    /// The action is discrete but the trigger is continuous, or the other way round.
+    WrongActionKind(String),
+    UnknownPreset {
+        trigger: String,
+        preset: String,
+    },
+    StepNotPositive(String),
+    EmptyLaunchPath(String),
+    EmptyUrl(String),
+    Chord {
+        trigger: String,
+        chord: String,
+        error: ChordError,
+    },
+}
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion => f.write_str("Unsupported config version"),
+            Self::NotPositive(name) => write!(f, "{name} must be positive and finite"),
+            Self::UnknownTrigger(id) => write!(f, "Unknown trigger: {id}"),
+            Self::WrongActionKind(id) => write!(f, "{id}: wrong action kind"),
+            Self::UnknownPreset { trigger, preset } => {
+                write!(f, "{trigger}: unknown preset {preset}")
+            }
+            Self::StepNotPositive(id) => write!(f, "{id}: step must be positive and finite"),
+            Self::EmptyLaunchPath(id) => write!(f, "{id}: empty launch path"),
+            Self::EmptyUrl(id) => write!(f, "{id}: empty URL"),
+            Self::Chord {
+                trigger,
+                chord,
+                error,
+            } => write!(f, "{trigger}: {}", error.message(chord)),
+        }
+    }
+}
 pub fn validate(c: &Config) -> Vec<String> {
+    problems(c).iter().map(ToString::to_string).collect()
+}
+/// Every problem in `c`, in the order `validate` reports them.
+pub fn problems(c: &Config) -> Vec<Problem> {
     let mut errors = vec![];
     if c.version != 1 {
-        errors.push("Unsupported config version".into());
+        errors.push(Problem::UnsupportedVersion);
     }
     for (name, value) in [
         ("edge_width_mm", c.edge_width_mm),
         ("swipe_distance_mm", c.swipe_distance_mm),
     ] {
         if !value.is_finite() || value <= 0. {
-            errors.push(format!("{name} must be positive and finite"));
+            errors.push(Problem::NotPositive(name));
         }
     }
     for (id, a) in &c.bindings {
         let Some(t) = triggers().iter().find(|t| t.id == id) else {
-            errors.push(format!("Unknown trigger: {id}"));
+            errors.push(Problem::UnknownTrigger(id.clone()));
             continue;
         };
         if !matches!(a, Action::None) && t.continuous != matches!(a, Action::Adjust { .. }) {
-            errors.push(format!("{id}: wrong action kind"));
+            errors.push(Problem::WrongActionKind(id.clone()));
         }
         let mut chords = vec![];
         match a {
             Action::Keys { keys } => chords.push(keys),
             Action::Preset { name } => {
                 if !presets().iter().any(|p| p.name == name) {
-                    errors.push(format!("{id}: unknown preset {name}"));
+                    errors.push(Problem::UnknownPreset {
+                        trigger: id.clone(),
+                        preset: name.clone(),
+                    });
                 }
             }
             Action::Adjust { target, step, .. } => {
                 if !step.is_finite() || *step <= 0. {
-                    errors.push(format!("{id}: step must be positive and finite"));
+                    errors.push(Problem::StepNotPositive(id.clone()));
                 }
                 if let AdjustTarget::Custom { increase, decrease } = target {
                     chords.extend([increase, decrease]);
                 }
             }
             Action::Launch { path, .. } if path.trim().is_empty() => {
-                errors.push(format!("{id}: empty launch path"))
+                errors.push(Problem::EmptyLaunchPath(id.clone()))
             }
-            Action::Url { url } if url.trim().is_empty() => errors.push(format!("{id}: empty URL")),
+            Action::Url { url } if url.trim().is_empty() => {
+                errors.push(Problem::EmptyUrl(id.clone()))
+            }
             _ => {}
         }
         for chord in chords {
-            if let Err(e) = parse_chord(chord) {
-                errors.push(format!("{id}: {e}"));
+            if let Err(error) = parse_chord_detailed(chord) {
+                errors.push(Problem::Chord {
+                    trigger: id.clone(),
+                    chord: chord.clone(),
+                    error,
+                });
             }
         }
     }
     errors
+}
+/// Why a config file could not be used as it is. `Display` gives the English text `load_config`
+/// has always reported; the UI can translate the variant instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigIssue {
+    /// The file was read but is not valid: either JSON that does not parse (`parse_error`), or a
+    /// config with `problems`. It has been replaced with the defaults, after being renamed to
+    /// `.json.bad` unless that failed (`backup_failed`).
+    Invalid {
+        problems: Vec<Problem>,
+        parse_error: Option<String>,
+        backup_failed: Option<String>,
+    },
+    /// The file exists but could not be read.
+    Unreadable(String),
+}
+impl fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid {
+                problems,
+                parse_error,
+                backup_failed,
+            } => {
+                let reason = match parse_error {
+                    Some(e) => e.clone(),
+                    None => problems
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                };
+                let rename = backup_failed
+                    .as_ref()
+                    .map(|e| format!("; backup failed: {e}"))
+                    .unwrap_or_default();
+                write!(f, "Invalid config: {reason}{rename}")
+            }
+            Self::Unreadable(e) => write!(f, "Cannot read config: {e}"),
+        }
+    }
 }
 pub fn config_path() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -542,30 +643,47 @@ pub fn config_path() -> PathBuf {
         .join("config.json")
 }
 pub fn load_config() -> (Config, Option<String>) {
-    load_from(&config_path())
+    let (config, issue) = load_config_detailed();
+    (config, issue.map(|issue| issue.to_string()))
+}
+pub fn load_config_detailed() -> (Config, Option<ConfigIssue>) {
+    load_from_detailed(&config_path())
 }
 pub fn load_from(path: &Path) -> (Config, Option<String>) {
+    let (config, issue) = load_from_detailed(path);
+    (config, issue.map(|issue| issue.to_string()))
+}
+pub fn load_from_detailed(path: &Path) -> (Config, Option<ConfigIssue>) {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
-            Ok(c) if validate(&c).is_empty() => (c, None),
-            result => {
-                let reason = match result {
-                    Err(e) => e.to_string(),
-                    Ok(c) => validate(&c).join("; "),
-                };
-                let bad = path.with_extension("json.bad");
-                let rename = replace_file(path, &bad)
-                    .err()
-                    .map(|e| format!("; backup failed: {e}"))
-                    .unwrap_or_default();
-                (
-                    Config::default(),
-                    Some(format!("Invalid config: {reason}{rename}")),
-                )
+            Ok(c) => {
+                let problems = problems(&c);
+                if problems.is_empty() {
+                    (c, None)
+                } else {
+                    (Config::default(), Some(back_up(path, problems, None)))
+                }
             }
+            Err(e) => (
+                Config::default(),
+                Some(back_up(path, vec![], Some(e.to_string()))),
+            ),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Config::default(), None),
-        Err(e) => (Config::default(), Some(format!("Cannot read config: {e}"))),
+        Err(e) => (
+            Config::default(),
+            Some(ConfigIssue::Unreadable(e.to_string())),
+        ),
+    }
+}
+/// Renames an invalid file to `.json.bad` and describes why it was rejected.
+fn back_up(path: &Path, problems: Vec<Problem>, parse_error: Option<String>) -> ConfigIssue {
+    let bad = path.with_extension("json.bad");
+    let backup_failed = replace_file(path, &bad).err().map(|e| e.to_string());
+    ConfigIssue::Invalid {
+        problems,
+        parse_error,
+        backup_failed,
     }
 }
 pub fn save_config(c: &Config) -> io::Result<()> {

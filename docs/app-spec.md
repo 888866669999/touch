@@ -162,8 +162,20 @@ pub enum AdjustTarget { Volume, Brightness, Seek, ScrollH, Zoom, Tabs, Desktops,
 impl Default for Config                       // = default_config()
 pub fn config_path() -> PathBuf
 pub fn load_config() -> (Config, Option<String>)   // warning text if the file was bad
+pub fn load_config_detailed() -> (Config, Option<ConfigIssue>)   // the same warning as data
 pub fn save_config(c: &Config) -> io::Result<()>
 pub fn validate(c: &Config) -> Vec<String>    // human-readable problems (bad chord, wrong action kind...)
+pub fn problems(c: &Config) -> Vec<Problem>   // the same problems as data, in the same order
+
+// The English text of Display is what validate, load_config and Conflict.message have always reported.
+// The app translates these values for the UI instead of parsing that text.
+pub enum Problem { UnsupportedVersion, NotPositive(&'static str), UnknownTrigger(String), WrongActionKind(String),
+                   UnknownPreset { trigger: String, preset: String }, StepNotPositive(String),
+                   EmptyLaunchPath(String), EmptyUrl(String),
+                   Chord { trigger: String, chord: String, error: ChordError } }   // impl Display
+pub enum ConfigIssue { Invalid { problems: Vec<Problem>, parse_error: Option<String>, backup_failed: Option<String> },
+                       Unreadable(String) }   // impl Display
+pub enum ChordError { Invalid, Modifier, TrailingKey, UnknownKey(String) }   // ChordError::message(&self, chord) -> String
 
 // Catalogue for the UI (single source of truth for ids, labels, grouping, descriptions)
 pub struct TriggerInfo { pub id: &'static str, pub label: &'static str, pub group: &'static str,
@@ -205,10 +217,16 @@ One window (~900x640, resizable, follows the Windows light/dark theme, Mica if G
 - Live indicator: when a gesture fires, its row flashes (from `EngineEvent`), which doubles as a way to learn
   gestures.
 - General page: enable/disable all, 3-finger drag, freeze cursor, edge width, swipe distance, start with Windows,
-  reset to defaults, open config folder, version + about.
+  check for updates, language, reset to defaults, open config folder, version + about.
+- Language: Follow system language (the default), English or 简体中文. The settings window and the tray menu
+  switch at once; the choice is saved in `ui.json` next to `update.json` (`{"language":"system"|"en"|"zh-cn"}`).
+  A Windows display language of Simplified Chinese selects 简体中文; anything else, including Traditional Chinese,
+  selects English. Catalogue ids (trigger, preset and adjust target names, group names) are the same in every
+  language; the app translates them by id.
 - Changes save immediately (no Save button) and are pushed to the engine.
 
 Tray: left-click opens settings; menu: Settings, Pause gestures (checkable), Start with Windows (checkable), Quit.
+The labels follow the same language setting.
 
 ## Release
 

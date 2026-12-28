@@ -2,6 +2,7 @@
 mod config;
 pub use config::*;
 mod actions;
+pub use actions::ChordError;
 pub mod gestures;
 #[cfg(windows)]
 mod platform;

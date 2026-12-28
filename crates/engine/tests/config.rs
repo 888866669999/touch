@@ -100,3 +100,97 @@ fn missing_bad_and_atomic_replacement() {
     assert!(!path.with_extension("json.tmp").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+#[test]
+fn problems_describe_the_validation_errors() {
+    let mut c = Config::default();
+    c.version = 2;
+    c.edge_width_mm = 0.;
+    c.bindings.insert(
+        "edge_left".into(),
+        Action::Keys {
+            keys: "Ctrl+A".into(),
+        },
+    );
+    c.bindings.insert(
+        "tap3".into(),
+        Action::Preset {
+            name: "bogus".into(),
+        },
+    );
+    c.bindings.insert("bogus".into(), Action::None);
+    let found = problems(&c);
+    // Unknown triggers come first: bindings is sorted by id, and "bogus" sorts before the rest.
+    assert_eq!(
+        found,
+        vec![
+            Problem::UnsupportedVersion,
+            Problem::NotPositive("edge_width_mm"),
+            Problem::UnknownTrigger("bogus".into()),
+            Problem::WrongActionKind("edge_left".into()),
+            Problem::UnknownPreset {
+                trigger: "tap3".into(),
+                preset: "bogus".into()
+            },
+        ]
+    );
+    assert_eq!(
+        validate(&c),
+        found.iter().map(ToString::to_string).collect::<Vec<_>>()
+    );
+    assert_eq!(validate(&c)[0], "Unsupported config version");
+    assert_eq!(validate(&c)[1], "edge_width_mm must be positive and finite");
+
+    let mut c = Config::default();
+    c.bindings.insert(
+        "tap4".into(),
+        Action::Keys {
+            keys: "Ctrl+wat".into(),
+        },
+    );
+    assert_eq!(
+        problems(&c),
+        vec![Problem::Chord {
+            trigger: "tap4".into(),
+            chord: "Ctrl+wat".into(),
+            error: ChordError::UnknownKey("wat".into())
+        }]
+    );
+    assert_eq!(validate(&c), vec!["tap4: Unknown key: wat"]);
+}
+#[test]
+fn config_issues_keep_their_english_text() {
+    let dir = std::env::temp_dir().join(format!("gestures-issue-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, "{broken").unwrap();
+    let (c, issue) = load_from_detailed(&path);
+    assert_eq!(c, Config::default());
+    let issue = issue.unwrap();
+    assert!(matches!(
+        issue,
+        ConfigIssue::Invalid {
+            ref problems,
+            parse_error: Some(_),
+            backup_failed: None
+        } if problems.is_empty()
+    ));
+    assert!(issue.to_string().starts_with("Invalid config: "));
+
+    let mut bad = Config::default();
+    bad.version = 3;
+    std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let (_, issue) = load_from_detailed(&path);
+    assert_eq!(
+        issue,
+        Some(ConfigIssue::Invalid {
+            problems: vec![Problem::UnsupportedVersion],
+            parse_error: None,
+            backup_failed: None
+        })
+    );
+    assert_eq!(
+        issue.unwrap().to_string(),
+        "Invalid config: Unsupported config version"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

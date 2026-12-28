@@ -1,8 +1,35 @@
 //! Strict chord parsing shared by config validation and the action worker.
+
+/// Why a chord such as `Ctrl+Shift+T` was rejected. `message` gives the English text the engine has
+/// always reported; the UI can translate the variant instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChordError {
+    /// The chord is empty or has an empty part (`Ctrl++`).
+    Invalid,
+    /// A modifier is the last key, or is given twice.
+    Modifier,
+    /// A non-modifier key comes before the end.
+    TrailingKey,
+    /// The key name is not recognised.
+    UnknownKey(String),
+}
+impl ChordError {
+    pub fn message(&self, chord: &str) -> String {
+        match self {
+            Self::Invalid => format!("Invalid chord: {chord}"),
+            Self::Modifier => format!("Invalid modifier in {chord}"),
+            Self::TrailingKey => format!("Only one non-modifier key allowed: {chord}"),
+            Self::UnknownKey(key) => format!("Unknown key: {key}"),
+        }
+    }
+}
 pub fn parse_chord(chord: &str) -> Result<Vec<u16>, String> {
+    parse_chord_detailed(chord).map_err(|e| e.message(chord))
+}
+pub fn parse_chord_detailed(chord: &str) -> Result<Vec<u16>, ChordError> {
     let parts: Vec<_> = chord.split('+').map(str::trim).collect();
     if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("Invalid chord: {chord}"));
+        return Err(ChordError::Invalid);
     }
     let mut out = vec![];
     for (i, p) in parts.iter().enumerate() {
@@ -16,12 +43,12 @@ pub fn parse_chord(chord: &str) -> Result<Vec<u16>, String> {
         };
         let vk = if let Some(m) = modifier {
             if i == parts.len() - 1 || out.contains(&m) {
-                return Err(format!("Invalid modifier in {chord}"));
+                return Err(ChordError::Modifier);
             }
             m
         } else {
             if i != parts.len() - 1 {
-                return Err(format!("Only one non-modifier key allowed: {chord}"));
+                return Err(ChordError::TrailingKey);
             }
             match key.as_str() {
                 "left" => 0x25,
@@ -52,13 +79,13 @@ pub fn parse_chord(chord: &str) -> Result<Vec<u16>, String> {
                 _ if key.starts_with('f') => {
                     let n = key[1..]
                         .parse::<u16>()
-                        .map_err(|_| format!("Unknown key: {p}"))?;
+                        .map_err(|_| ChordError::UnknownKey(p.to_string()))?;
                     if !(1..=24).contains(&n) {
-                        return Err(format!("Unknown key: {p}"));
+                        return Err(ChordError::UnknownKey(p.to_string()));
                     }
                     0x6f + n
                 }
-                _ => return Err(format!("Unknown key: {p}")),
+                _ => return Err(ChordError::UnknownKey(p.to_string())),
             }
         };
         out.push(vk);
@@ -137,6 +164,34 @@ mod tests {
         ] {
             assert!(parse_chord(chord).is_err(), "{chord}");
         }
+    }
+    #[test]
+    fn chord_errors_keep_their_english_text() {
+        for (chord, error) in [
+            ("", "Invalid chord: "),
+            ("Ctrl++", "Invalid chord: Ctrl++"),
+            ("Ctrl", "Invalid modifier in Ctrl"),
+            ("Ctrl+Ctrl+A", "Invalid modifier in Ctrl+Ctrl+A"),
+            ("A+B", "Only one non-modifier key allowed: A+B"),
+            ("F25", "Unknown key: F25"),
+            ("Ctrl+wat", "Unknown key: wat"),
+        ] {
+            assert_eq!(parse_chord(chord).unwrap_err(), error, "{chord}");
+            assert_eq!(
+                parse_chord_detailed(chord).unwrap_err().message(chord),
+                error,
+                "{chord}"
+            );
+        }
+        assert_eq!(parse_chord_detailed("A+B"), Err(ChordError::TrailingKey));
+        assert_eq!(
+            parse_chord_detailed("Ctrl+Ctrl+A"),
+            Err(ChordError::Modifier)
+        );
+        assert_eq!(
+            parse_chord_detailed("F0"),
+            Err(ChordError::UnknownKey("F0".into()))
+        );
     }
     #[test]
     fn every_preset_has_a_chord() {
