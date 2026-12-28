@@ -10,12 +10,13 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
   system language uses 简体中文 when the Windows display language is Simplified Chinese and English for anything
   else. The settings window and the tray menu switch at once, and the choice is kept in `ui.json` next to your
   settings. (#9, by @888866669999)
-- **Vertical scroll** as a continuous action for edges and twists, next to horizontal scroll.
-- **Start with Windows** keeps working after Touch is moved or rebuilt. The Run entry is rewritten to the running
-  executable at startup, turning the setting on or off in Settings updates the tray menu right away, and path
-  quoting is covered by a test.
-- Internal: the engine reports config problems and update failures as typed values so the UI can translate them.
-  (`skip-changelog` for the refactor itself; the visible result is the language setting.)
+- **Vertical scroll** as a continuous action for edges and twists, next to horizontal scroll. (#9, by @888866669999)
+
+### Fixed
+
+- **Start with Windows** works again after the Touch folder is moved: if the program it points at is gone, Touch
+  points it at itself when it starts. Turning the setting on or off in Settings now updates the tray menu right away.
+  (#9, by @888866669999)
 
 ## [0.2.0] - 2026-12-05
 
